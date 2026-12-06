@@ -1,9 +1,15 @@
 import streamlit as st
+import streamlit.components.v1 as components
 from openai import OpenAI
-from audio_recorder_streamlit import audio_recorder
 from collections import Counter
 from datetime import datetime, timezone, timedelta
+from difflib import SequenceMatcher
 import pandas as pd
+import tempfile
+import inspect
+import base64
+import os
+import re
 import io
 import random
 
@@ -18,6 +24,413 @@ API_KEY = st.secrets["OPENAI_API_KEY"].strip()
 client = OpenAI(api_key=API_KEY)
 
 st.set_page_config(page_title="맞춤형 기초학력 지원 앱", layout="wide")
+
+# ==========================================
+# 0. 커스텀 녹음기 (1초 지연 빨간불 점등 + 실시간 음파 파형)
+# ==========================================
+RECORDER_HTML = """<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<style>
+  * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif; }
+  body { margin: 0; padding: 6px 2px; background: transparent; }
+  .rec-card {
+    border: 2px solid #E2E8F0;
+    border-radius: 16px;
+    padding: 14px 18px;
+    background: #FFFFFF;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+    transition: border-color 0.25s ease, background-color 0.25s ease;
+  }
+  .rec-card.warming { border-color: #F59E0B; background: #FFFBEB; }
+  .rec-card.recording { border-color: #EF4444; background: #FEF2F2; }
+  .top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .status-wrap { display: flex; align-items: center; gap: 10px; }
+  .led {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #CBD5E1;
+    flex-shrink: 0;
+  }
+  .led.warming {
+    background: #F59E0B;
+    box-shadow: 0 0 8px rgba(245, 158, 11, 0.7);
+  }
+  .led.recording {
+    background: #EF4444;
+    box-shadow: 0 0 12px rgba(239, 68, 68, 0.9);
+    animation: pulse 1s infinite;
+  }
+  @keyframes pulse {
+    0% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.25); opacity: 0.75; }
+    100% { transform: scale(1); opacity: 1; }
+  }
+  .status-text { font-size: 15px; font-weight: 700; color: #334155; }
+  .status-text.warming { color: #B45309; }
+  .status-text.recording { color: #DC2626; }
+  .btn-rec {
+    border: none;
+    border-radius: 12px;
+    padding: 10px 18px;
+    font-size: 15px;
+    font-weight: 700;
+    cursor: pointer;
+    color: #FFFFFF;
+    background: #2563EB;
+    transition: transform 0.1s ease, background 0.2s ease;
+  }
+  .btn-rec:hover { background: #1D4ED8; }
+  .btn-rec:active { transform: scale(0.98); }
+  .btn-rec.warming { background: #D97706; }
+  .btn-rec.recording { background: #DC2626; }
+  .btn-rec.recording:hover { background: #B91C1C; }
+  canvas {
+    width: 100%;
+    height: 76px;
+    display: block;
+    border-radius: 10px;
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+  }
+  .err-msg { color: #DC2626; font-size: 13px; margin-top: 6px; display: none; }
+</style>
+</head>
+<body>
+<div class="rec-card" id="card">
+  <div class="top-row">
+    <div class="status-wrap">
+      <div class="led" id="led"></div>
+      <div class="status-text" id="statusText">버튼을 누르면 1초 뒤 빨간 불이 켜져요</div>
+    </div>
+    <button class="btn-rec" id="actionBtn" type="button">🎤 눌러서 녹음 시작하기</button>
+  </div>
+  <canvas id="waveCanvas" width="760" height="76"></canvas>
+  <div class="err-msg" id="errMsg"></div>
+</div>
+
+<script>
+  // Streamlit Component 통신 헬퍼
+  function sendToStreamlit(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+  }
+  function setFrameHeight() {
+    sendToStreamlit("streamlit:setFrameHeight", { height: document.body.scrollHeight + 8 });
+  }
+  window.addEventListener("message", function(event) {
+    if (event.data && event.data.type === "streamlit:render") {
+      setFrameHeight();
+    }
+  });
+  sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+  setTimeout(setFrameHeight, 80);
+
+  const card = document.getElementById("card");
+  const led = document.getElementById("led");
+  const statusText = document.getElementById("statusText");
+  const actionBtn = document.getElementById("actionBtn");
+  const errMsg = document.getElementById("errMsg");
+  const canvas = document.getElementById("waveCanvas");
+  const ctx = canvas.getContext("2d");
+
+  let state = "idle"; // idle | warming | recording
+  let audioCtx = null;
+  let mediaStream = null;
+  let analyser = null;
+  let processor = null;
+  let pcmChunks = [];
+  let inputSampleRate = 44100;
+  let warmTimer = null;
+  let secTimer = null;
+  let elapsedSec = 0;
+  let animId = null;
+
+  function drawIdleWave() {
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = "#CBD5E1";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(16, h / 2);
+    ctx.lineTo(w - 16, h / 2);
+    ctx.stroke();
+  }
+  drawIdleWave();
+
+  function drawLiveWave() {
+    if (state === "idle" || !analyser) return;
+    animId = requestAnimationFrame(drawLiveWave);
+
+    const w = canvas.width;
+    const h = canvas.height;
+    const bufferLength = analyser.fftSize;
+    const dataArray = new Uint8Array(bufferLength);
+    analyser.getByteTimeDomainData(dataArray);
+
+    ctx.clearRect(0, 0, w, h);
+
+    // 중앙 기준선
+    ctx.strokeStyle = "#E2E8F0";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, h / 2);
+    ctx.lineTo(w, h / 2);
+    ctx.stroke();
+
+    // 실시간 파형 선
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = (state === "recording") ? "#EF4444" : "#F59E0B";
+    ctx.beginPath();
+
+    const sliceWidth = w / bufferLength;
+    let x = 0;
+    for (let i = 0; i < bufferLength; i++) {
+      const v = dataArray[i] / 128.0;
+      const y = (v * h) / 2;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+      x += sliceWidth;
+    }
+    ctx.lineTo(w, h / 2);
+    ctx.stroke();
+  }
+
+  function downsampleBuffer(buffer, sampleRate, outRate) {
+    if (outRate >= sampleRate) return buffer;
+    const ratio = sampleRate / outRate;
+    const newLength = Math.round(buffer.length / ratio);
+    const result = new Float32Array(newLength);
+    let offsetResult = 0;
+    let offsetBuffer = 0;
+    while (offsetResult < result.length) {
+      const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+      let accum = 0, count = 0;
+      for (let i = offsetBuffer; i < nextOffsetBuffer && i < buffer.length; i++) {
+        accum += buffer[i];
+        count++;
+      }
+      result[offsetResult] = count > 0 ? accum / count : 0;
+      offsetResult++;
+      offsetBuffer = nextOffsetBuffer;
+    }
+    return result;
+  }
+
+  function encodeWAV(samples, sampleRate) {
+    const buffer = new ArrayBuffer(44 + samples.length * 2);
+    const view = new DataView(buffer);
+    function writeString(offset, str) {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+    }
+    writeString(0, "RIFF");
+    view.setUint32(4, 36 + samples.length * 2, true);
+    writeString(8, "WAVE");
+    writeString(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeString(36, "data");
+    view.setUint32(40, samples.length * 2, true);
+
+    let offset = 44;
+    for (let i = 0; i < samples.length; i++, offset += 2) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+    }
+    return buffer;
+  }
+
+  function arrayBufferToBase64(buffer) {
+    let binary = "";
+    const bytes = new Uint8Array(buffer);
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  async function startRecording() {
+    errMsg.style.display = "none";
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new AudioContextClass();
+      inputSampleRate = audioCtx.sampleRate;
+
+      const source = audioCtx.createMediaStreamSource(mediaStream);
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0.8;
+
+      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      pcmChunks = [];
+
+      // 버튼 클릭 즉시 내부 녹음 버퍼링 시작
+      processor.onaudioprocess = function(e) {
+        if (state === "warming" || state === "recording") {
+          const channelData = e.inputBuffer.getChannelData(0);
+          pcmChunks.push(new Float32Array(channelData));
+        }
+      };
+
+      source.connect(analyser);
+      analyser.connect(processor);
+      processor.connect(audioCtx.destination);
+
+      // 0~1초: 마이크 신호등 1초 지연 (노란색 준비 표시)
+      state = "warming";
+      card.className = "rec-card warming";
+      led.className = "led warming";
+      statusText.className = "status-text warming";
+      statusText.textContent = "⏳ 마이크 켜는 중... (1초 뒤 빨간 불이 켜지면 말하세요)";
+      actionBtn.className = "btn-rec warming";
+      actionBtn.textContent = "⏹️ 녹음 취소";
+      drawLiveWave();
+
+      // 정확히 1초(1000ms) 후 빨간 불 점등
+      warmTimer = setTimeout(function() {
+        if (state !== "warming") return;
+        state = "recording";
+        elapsedSec = 0;
+        card.className = "rec-card recording";
+        led.className = "led recording";
+        statusText.className = "status-text recording";
+        statusText.textContent = "🔴 녹음 중! 지금 또박또박 읽어보세요 (0초)";
+        actionBtn.className = "btn-rec recording";
+        actionBtn.textContent = "⏹️ 다 읽었어요 (녹음 끝내기)";
+
+        secTimer = setInterval(function() {
+          elapsedSec += 1;
+          statusText.textContent = `🔴 녹음 중! 지금 또박또박 읽어보세요 (${elapsedSec}초)`;
+        }, 1000);
+      }, 1000);
+
+    } catch (err) {
+      errMsg.textContent = "⚠️ 마이크 권한을 허용해 주세요: " + err.message;
+      errMsg.style.display = "block";
+      setFrameHeight();
+    }
+  }
+
+  function stopAndSendRecording() {
+    clearTimeout(warmTimer);
+    clearInterval(secTimer);
+    if (animId) cancelAnimationFrame(animId);
+
+    const prevState = state;
+    state = "idle";
+
+    if (processor) { processor.disconnect(); processor = null; }
+    if (mediaStream) {
+      mediaStream.getTracks().forEach(t => t.stop());
+      mediaStream = null;
+    }
+    if (audioCtx) { audioCtx.close(); audioCtx = null; }
+
+    card.className = "rec-card";
+    led.className = "led";
+    statusText.className = "status-text";
+    actionBtn.className = "btn-rec";
+    actionBtn.textContent = "🎤 눌러서 녹음 시작하기";
+    drawIdleWave();
+
+    if (prevState === "warming" || pcmChunks.length === 0) {
+      statusText.textContent = "빨간 불이 켜진 뒤에 읽고 끝내기 버튼을 눌러주세요!";
+      return;
+    }
+
+    statusText.textContent = "✅ 녹음 완료! AI 선생님이 확인하고 있어요...";
+
+    let totalLen = 0;
+    for (const chunk of pcmChunks) totalLen += chunk.length;
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const chunk of pcmChunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+
+    const downsampled = downsampleBuffer(merged, inputSampleRate, 16000);
+    const wavBuffer = encodeWAV(downsampled, 16000);
+    const b64 = arrayBufferToBase64(wavBuffer);
+
+    sendToStreamlit("streamlit:setComponentValue", {
+      value: { b64: b64, nonce: String(Date.now()) },
+      dataType: "json"
+    });
+  }
+
+  actionBtn.addEventListener("click", function() {
+    if (state === "idle") {
+      startRecording();
+    } else {
+      stopAndSendRecording();
+    }
+  });
+</script>
+</body>
+</html>
+"""
+
+@st.cache_resource
+def get_waveform_recorder_component():
+    comp_dir = os.path.join(tempfile.gettempdir(), "kst_waveform_recorder_v1")
+    os.makedirs(comp_dir, exist_ok=True)
+    index_path = os.path.join(comp_dir, "index.html")
+    with open(index_path, "w", encoding="utf-8") as f:
+        f.write(RECORDER_HTML)
+    return components.declare_component("kst_waveform_recorder_v1", path=comp_dir)
+
+waveform_recorder = get_waveform_recorder_component()
+
+def render_waveform_mic(key: str):
+    """새로운 녹음이 완료되었을 때만 WAV 바이트를 반환 (중복 처리 방지)"""
+    res = waveform_recorder(key=key, default=None)
+    if isinstance(res, dict) and res.get("b64") and res.get("nonce"):
+        nonce_key = f"_handled_nonce_{key}"
+        if st.session_state.get(nonce_key) != res["nonce"]:
+            st.session_state[nonce_key] = res["nonce"]
+            return base64.b64decode(res["b64"])
+    return None
+
+# ==========================================
+# 0-2. 음성 자료 지원(TTS 읽어주기) 헬퍼
+# ==========================================
+def play_tts_audio(text_to_read: str):
+    """텍스트를 초등 저학년 속도에 맞춰 음성(MP3)으로 변환해 재생"""
+    if "tts_cache" not in st.session_state:
+        st.session_state.tts_cache = {}
+    
+    if text_to_read not in st.session_state.tts_cache:
+        with st.spinner("🔊 선생님 목소리를 준비하고 있어요..."):
+            speech = client.audio.speech.create(
+                model="tts-1",
+                voice="nova",
+                input=text_to_read,
+                speed=0.85
+            )
+            st.session_state.tts_cache[text_to_read] = speech.content
+            
+    audio_bytes = st.session_state.tts_cache[text_to_read]
+    if "autoplay" in inspect.signature(st.audio).parameters:
+        st.audio(audio_bytes, format="audio/mp3", autoplay=True)
+    else:
+        st.audio(audio_bytes, format="audio/mp3")
 
 # ==========================================
 # 1. 한 글자 읽기 데이터 (초·중·종성 및 출제 목록)
@@ -110,6 +523,141 @@ def format_slash_hint(sentence):
     return " / ".join(body.split()) + end_punct
 
 # ==========================================
+# 2-2. 교과서 긴 글(문단) 읽기 데이터 (1학년 3문장 / 2학년 4문장)
+# ==========================================
+PARAGRAPHS_GRADE1 = [
+    {
+        "unit": "1학년 국어 · 나와 가족",
+        "sentences": [
+            "우리 가족은 모두 네 명입니다.",
+            "아침마다 다 같이 모여 맛있게 밥을 먹습니다.",
+            "나는 우리 가족을 정말 사랑합니다."
+        ]
+    },
+    {
+        "unit": "1학년 국어 · 학교와 이웃",
+        "sentences": [
+            "아침에 일찍 일어나 가방을 메고 학교에 갑니다.",
+            "교실 문을 열고 친구들에게 반갑게 인사합니다.",
+            "오늘도 선생님과 재미있는 공부를 합니다."
+        ]
+    },
+    {
+        "unit": "1학년 국어 · 문장 부호 살려 읽기",
+        "sentences": [
+            "봄비가 촉촉하게 내립니다.",
+            "땅속에서 작은 새싹이 고개를 내밉니다.",
+            "와, 노란 개나리꽃도 활짝 피었습니다!"
+        ]
+    },
+    {
+        "unit": "1학년 국어 · 자연과 동물",
+        "sentences": [
+            "하얀 토끼가 풀밭에서 깡충깡충 뜁니다.",
+            "귀를 쫑긋 세우고 주위를 둘러봅니다.",
+            "달콤한 당근을 찾았는지 기분이 좋아 보입니다."
+        ]
+    },
+    {
+        "unit": "1학년 국어 · 바른 생활",
+        "sentences": [
+            "점심시간에 친구들과 운동장에서 공놀이를 했습니다.",
+            "종이 울리자 손을 깨끗이 씻고 교실로 들어왔습니다.",
+            "자리에 바르게 앉아 다음 수업을 준비합니다."
+        ]
+    }
+]
+
+PARAGRAPHS_GRADE2 = [
+    {
+        "unit": "2학년 국어 · 겪은 일 나타내기",
+        "sentences": [
+            "주말에 가족과 함께 가까운 공원에 다녀왔습니다.",
+            "시원한 바람이 불어서 산책하기에 딱 좋았습니다.",
+            "연못 위에서 헤엄치는 오리 가족도 보았습니다.",
+            "다음에 또 놀러 오자고 약속하며 집으로 돌아왔습니다."
+        ]
+    },
+    {
+        "unit": "2학년 국어 · 분위기를 살려 읽기",
+        "sentences": [
+            "깊은 밤 숲속에 조용히 달빛이 비칩니다.",
+            "부엉이 한 마리가 나뭇가지에 앉아 노래를 부릅니다.",
+            "풀벌레들도 작은 목소리로 장단을 맞춥니다.",
+            "숲속 친구들이 모두 행복한 꿈을 꾸며 잠이 듭니다."
+        ]
+    },
+    {
+        "unit": "2학년 국어 · 마음을 전해요",
+        "sentences": [
+            "친구가 미술 시간에 색연필을 빌려주었습니다.",
+            "덕분에 멋진 그림을 끝까지 완성할 수 있었습니다.",
+            "나는 친구에게 고맙다고 진심을 담아 말했습니다.",
+            "서로 돕고 배려하니 우리 반이 더욱 따뜻해졌습니다."
+        ]
+    },
+    {
+        "unit": "2학년 국어 · 장면을 상상하며",
+        "sentences": [
+            "여름 방학에 할머니 댁 마당에서 수박을 먹었습니다.",
+            "빨갛고 시원한 수박이 입안에서 사르르 녹았습니다.",
+            "밤하늘에는 반짝이는 별들이 가득 떠 있었습니다.",
+            "평상에 누워 별자리를 찾던 시간이 오래 기억에 남습니다."
+        ]
+    },
+    {
+        "unit": "2학년 국어 · 서로 존중해요",
+        "sentences": [
+            "친구와 이야기할 때는 상대방의 눈을 바라봅니다.",
+            "친구가 말을 마칠 때까지 끝까지 귀 기울여 듣습니다.",
+            "고운 말로 대답하면 듣는 사람도 기분이 좋아집니다.",
+            "우리는 서로의 마음을 아끼는 멋진 이학년입니다."
+        ]
+    }
+]
+
+def generate_paragraph(stage, exclude_text=None):
+    """1단계(3문장) 또는 2단계(4문장) 문단 데이터를 랜덤 반환"""
+    pool = PARAGRAPHS_GRADE1 if stage == 1 else PARAGRAPHS_GRADE2
+    while True:
+        item = random.choice(pool)
+        full_text = " ".join(item["sentences"])
+        if full_text != exclude_text:
+            return item
+
+def normalize_korean_only(text: str) -> str:
+    return re.sub(r"[^가-힣0-9]", "", text)
+
+def evaluate_paragraph_reading(target_sentences, spoken_text):
+    """문단 전체 음절 정확도 및 누락·오독 어절 분석"""
+    target_full = " ".join(target_sentences)
+    norm_target = normalize_korean_only(target_full)
+    norm_spoken = normalize_korean_only(spoken_text)
+    
+    if not norm_spoken:
+        return 0.0, []
+    
+    ratio = SequenceMatcher(None, norm_target, norm_spoken).ratio()
+    accuracy = round(ratio * 100, 1)
+    
+    # 어절 단위 누락/오독 탐지
+    target_words = [re.sub(r"[^\w가-힣]", "", w) for w in target_full.split()]
+    spoken_words = [re.sub(r"[^\w가-힣]", "", w) for w in spoken_text.split()]
+    
+    missing_or_wrong = []
+    for tw in target_words:
+        if not tw:
+            continue
+        if tw in spoken_words or tw in norm_spoken:
+            continue
+        # 유사한 어절이 있는지 확인
+        best_sim = max([SequenceMatcher(None, tw, sw).ratio() for sw in spoken_words], default=0.0)
+        if best_sim < 0.7:
+            missing_or_wrong.append(tw)
+            
+    return accuracy, missing_or_wrong
+
+# ==========================================
 # 3. 수학 학습 데이터 (크기 비교 및 문장제)
 # ==========================================
 def generate_compare_numbers(stage, exclude_pair=None):
@@ -164,10 +712,17 @@ def generate_word_problem(exclude_text=None):
 # ==========================================
 # 4. 실제 학습 이력 기록(Logging) 함수 (한국 시간 KST 적용)
 # ==========================================
-def log_attempt(subject, activity, question, student_answer, is_correct, error_type, hint_used=False):
+def log_attempt(subject, activity, question, student_answer, is_correct, error_type, hint_used=False, tts_used=False):
     """학생용 탭에서 실제로 풀이한 결과만 한국 시간(KST)과 함께 저장"""
     s_info = st.session_state.student_info or {"grade": "미입력", "class": "미입력", "number": 0, "name": "미입력"}
     student_label = f"{s_info['grade']} {s_info['class']} {s_info['number']}번 {s_info['name']}"
+    
+    support_tags = []
+    if hint_used:
+        support_tags.append("시각힌트")
+    if tts_used:
+        support_tags.append("음성듣기")
+    support_str = ", ".join(support_tags) if support_tags else "미사용"
     
     st.session_state.learning_logs.insert(0, {
         "시간(KST)": get_kst_now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -182,7 +737,7 @@ def log_attempt(subject, activity, question, student_answer, is_correct, error_t
         "학생 응답": student_answer,
         "결과": "정답" if is_correct else "오답",
         "오류 유형": "없음" if is_correct else error_type,
-        "힌트 사용": "사용" if hint_used else "미사용"
+        "힌트 사용": support_str
     })
 
 # ==========================================
@@ -209,6 +764,8 @@ if "k1_last_spoken" not in st.session_state:
     st.session_state.k1_last_spoken = ""
 if "k1_leveled_up" not in st.session_state:
     st.session_state.k1_leveled_up = False
+if "k1_tts_used" not in st.session_state:
+    st.session_state.k1_tts_used = False
 
 # [국어 2] 띄어 읽기 연습 상태
 if "k2_stage" not in st.session_state:
@@ -223,6 +780,26 @@ if "k2_last_spoken" not in st.session_state:
     st.session_state.k2_last_spoken = ""
 if "show_slash_hint" not in st.session_state:
     st.session_state.show_slash_hint = False
+if "k2_tts_used" not in st.session_state:
+    st.session_state.k2_tts_used = False
+
+# [국어 3] 긴 글(문단) 읽기 상태
+if "k3_stage" not in st.session_state:
+    st.session_state.k3_stage = 1
+if "k3_target" not in st.session_state:
+    st.session_state.k3_target = generate_paragraph(1)
+if "k3_solved" not in st.session_state:
+    st.session_state.k3_solved = False
+if "k3_q_count" not in st.session_state:
+    st.session_state.k3_q_count = 0
+if "k3_last_spoken" not in st.session_state:
+    st.session_state.k3_last_spoken = ""
+if "k3_last_acc" not in st.session_state:
+    st.session_state.k3_last_acc = 0.0
+if "k3_show_guide" not in st.session_state:
+    st.session_state.k3_show_guide = False
+if "k3_tts_used" not in st.session_state:
+    st.session_state.k3_tts_used = False
 
 # [수학 1] 크기 비교 상태
 if "m1_stage" not in st.session_state:
@@ -252,6 +829,7 @@ def reset_student_progress():
     st.session_state.k1_solved = False
     st.session_state.k1_last_spoken = ""
     st.session_state.k1_leveled_up = False
+    st.session_state.k1_tts_used = False
     st.session_state.k1_q_count += 1
     
     st.session_state.k2_stage = 1
@@ -259,7 +837,17 @@ def reset_student_progress():
     st.session_state.k2_solved = False
     st.session_state.k2_last_spoken = ""
     st.session_state.show_slash_hint = False
+    st.session_state.k2_tts_used = False
     st.session_state.k2_q_count += 1
+    
+    st.session_state.k3_stage = 1
+    st.session_state.k3_target = generate_paragraph(1)
+    st.session_state.k3_solved = False
+    st.session_state.k3_last_spoken = ""
+    st.session_state.k3_last_acc = 0.0
+    st.session_state.k3_show_guide = False
+    st.session_state.k3_tts_used = False
+    st.session_state.k3_q_count += 1
     
     st.session_state.m1_stage = 1
     st.session_state.m1_pair = generate_compare_numbers(1)
@@ -289,7 +877,7 @@ if mode == "학생용":
         with st.form("student_login_form"):
             col1, col2, col3, col4 = st.columns([1.2, 1.2, 1.2, 2])
             with col1:
-                grade_in = st.selectbox("학년", ["1학년", "2학년", "3학년", "4학년", "5학년", "6학년"])
+                grade_in = st.selectbox("학년", ["1학년", "2학년"])
             with col2:
                 class_in = st.selectbox("반", [f"{i}반" for i in range(1, 11)])
             with col3:
@@ -336,7 +924,11 @@ if mode == "학생용":
         # --- 국어 학습 탭 ---
         # ==========================================
         with tab_korean:
-            korean_choice = st.radio("어떤 연습을 할까요?", ["1. 비슷한 글자 찾기", "2. 띄어 읽기 연습"], horizontal=True)
+            korean_choice = st.radio(
+                "어떤 연습을 할까요?",
+                ["1. 비슷한 글자 찾기", "2. 띄어 읽기 연습", "3. 긴 글(문단) 읽기 연습"],
+                horizontal=True
+            )
             st.divider()
             
             # ------------------------------------------
@@ -360,6 +952,7 @@ if mode == "학생용":
                     st.session_state.k1_solved = False
                     st.session_state.k1_last_spoken = ""
                     st.session_state.k1_leveled_up = False
+                    st.session_state.k1_tts_used = False
                     st.session_state.k1_target = generate_word(selected_stage)
                     st.session_state.k1_q_count += 1
                     st.rerun()
@@ -380,6 +973,13 @@ if mode == "학생용":
                 target_word = st.session_state.k1_target
                 st.markdown(f"<h1 style='text-align: center; font-size: 110px; margin: 10px 0;'>{target_word}</h1>", unsafe_allow_html=True)
                 
+                # 음성 자료 지원 버튼
+                tts_col1, tts_col2, tts_col3 = st.columns([1.5, 2, 1.5])
+                with tts_col2:
+                    if st.button("🔊 글자 소리 들어보기", key=f"k1_tts_btn_{st.session_state.k1_q_count}", use_container_width=True):
+                        st.session_state.k1_tts_used = True
+                        play_tts_audio(target_word)
+                
                 if st.session_state.k1_solved:
                     if st.session_state.k1_last_spoken:
                         st.info(f"🎤 학생이 낸 소리: **{st.session_state.k1_last_spoken}**")
@@ -395,18 +995,14 @@ if mode == "학생용":
                         st.session_state.k1_solved = False
                         st.session_state.k1_last_spoken = ""
                         st.session_state.k1_leveled_up = False
+                        st.session_state.k1_tts_used = False
                         st.session_state.k1_q_count += 1
                         st.rerun()
                 
                 else:
-                    st.info("👇 마이크를 누르고 **아이콘이 빨간색으로 변하면** 글자를 읽어보세요. (한 번만 읽어도 되고, 여러 번 반복해서 읽어도 좋아요!)")
+                    st.info("👇 아래 녹음 버튼을 누른 뒤 **1초 후 빨간 불이 켜지면** 글자를 읽고, 다 읽으면 끝내기 버튼을 눌러주세요!")
                     
-                    audio_bytes = audio_recorder(
-                        text="클릭해서 녹음 시작", 
-                        icon_size="2x", 
-                        pause_threshold=10.0,
-                        key=f"k_mic_1_{st.session_state.k1_q_count}"
-                    )
+                    audio_bytes = render_waveform_mic(key=f"k_mic_1_{st.session_state.k1_q_count}")
                     
                     if audio_bytes:
                         st.audio(audio_bytes, format="audio/wav")
@@ -438,7 +1034,7 @@ if mode == "학생용":
                                     max_count = counts.most_common(1)[0][1]
                                     
                                     if counts[target_word] == max_count:
-                                        log_attempt("국어", "비슷한 글자 찾기", target_word, spoken_text, True, "없음")
+                                        log_attempt("국어", "비슷한 글자 찾기", target_word, spoken_text, True, "없음", tts_used=st.session_state.k1_tts_used)
                                         st.session_state.k1_solved = True
                                         st.session_state.k1_last_spoken = spoken_text
                                         st.session_state.k1_streak += 1
@@ -477,7 +1073,7 @@ if mode == "학생용":
                                             wrong_parts.append("받침(끝소리)")
                                         
                                         wrong_desc = ", ".join(wrong_parts)
-                                        log_attempt("국어", "비슷한 글자 찾기", target_word, spoken_char, False, f"{wrong_desc} 오류")
+                                        log_attempt("국어", "비슷한 글자 찾기", target_word, spoken_char, False, f"{wrong_desc} 오류", tts_used=st.session_state.k1_tts_used)
                                         st.error(f"💡 주로 '{spoken_char}'(으)로 읽었네요. 아쉽지만 **{wrong_desc}** 부분을 잘못 읽었어요.")
                                         
                                         cho_html = f"<span style='color: red;'>{target_cho}</span>" if not cho_ok else target_cho
@@ -492,8 +1088,8 @@ if mode == "학생용":
                                             else:
                                                 st.markdown(f"<h3 style='text-align: center;'>정답은 {cho_html} + {jung_html} 예요. 다시 읽어볼까요?</h3>", unsafe_allow_html=True)
                                 else:
-                                    st.error("💡 무슨 말인지 잘 못 들었어요. 다시 크고 또박또박 말해볼까요?")
-                                        
+                                    st.error("💡 무슨 말인지 잘 못 들었어요. 빨간 불이 켜진 뒤 다시 크고 또박또박 말해볼까요?")
+                                    
                             except Exception as e:
                                 if "audio_too_short" in str(e):
                                     st.warning("⚠️ 녹음된 소리가 너무 짧거나 마이크가 인식되지 않았어요. 마이크 연결과 권한을 확인해 주세요!")
@@ -503,6 +1099,7 @@ if mode == "학생용":
                     st.write("")
                     if st.button("🔄 다른 글자로 바꾸기", key="skip_word_btn"):
                         st.session_state.k1_target = generate_word(st.session_state.k1_stage, exclude_word=target_word)
+                        st.session_state.k1_tts_used = False
                         st.session_state.k1_q_count += 1
                         st.rerun()
 
@@ -527,6 +1124,7 @@ if mode == "학생용":
                     st.session_state.k2_solved = False
                     st.session_state.k2_last_spoken = ""
                     st.session_state.show_slash_hint = False
+                    st.session_state.k2_tts_used = False
                     st.session_state.k2_q_count += 1
                     st.rerun()
                 
@@ -547,6 +1145,7 @@ if mode == "학생용":
                         st.session_state.k2_solved = False
                         st.session_state.k2_last_spoken = ""
                         st.session_state.show_slash_hint = False
+                        st.session_state.k2_tts_used = False
                         st.session_state.k2_q_count += 1
                         st.rerun()
                 
@@ -558,14 +1157,16 @@ if mode == "학생용":
                     else:
                         text_placeholder.markdown(f"<h2 style='text-align: center; margin: 20px 0;'>{target_sentence}</h2>", unsafe_allow_html=True)
                     
-                    st.info("👇 마이크를 누르고 **아이콘이 빨간색으로 변하면** 읽어보세요. (다 읽은 뒤 한 번 더 클릭)")
+                    # 음성 자료 지원 버튼
+                    tts_col1, tts_col2, tts_col3 = st.columns([1.5, 2, 1.5])
+                    with tts_col2:
+                        if st.button("🔊 문장 소리 들어보기", key=f"k2_tts_btn_{st.session_state.k2_q_count}", use_container_width=True):
+                            st.session_state.k2_tts_used = True
+                            play_tts_audio(target_sentence)
                     
-                    audio_bytes_2 = audio_recorder(
-                        text="클릭해서 녹음 시작", 
-                        icon_size="2x", 
-                        pause_threshold=10.0,
-                        key=f"k_mic_2_{st.session_state.k2_q_count}"
-                    )
+                    st.info("👇 아래 녹음 버튼을 누른 뒤 **1초 후 빨간 불이 켜지면** 읽고, 다 읽으면 끝내기 버튼을 눌러주세요!")
+                    
+                    audio_bytes_2 = render_waveform_mic(key=f"k_mic_2_{st.session_state.k2_q_count}")
                     
                     if audio_bytes_2:
                         st.audio(audio_bytes_2, format="audio/wav")
@@ -594,14 +1195,14 @@ if mode == "학생용":
                                 target_words = clean_target_2.split()
                                 
                                 if spoken_words == target_words:
-                                    log_attempt("국어", "띄어 읽기 연습", target_sentence, clean_spoken_2, True, "없음", hint_used=st.session_state.show_slash_hint)
+                                    log_attempt("국어", "띄어 읽기 연습", target_sentence, clean_spoken_2, True, "없음", hint_used=st.session_state.show_slash_hint, tts_used=st.session_state.k2_tts_used)
                                     st.session_state.k2_solved = True
                                     st.session_state.k2_last_spoken = clean_spoken_2
                                     st.session_state.show_slash_hint = False
                                     st.rerun()
                                 else:
                                     err_type = "띄어 읽기 오류" if "".join(spoken_words) == "".join(target_words) else "어절·띄어 읽기 오류"
-                                    log_attempt("국어", "띄어 읽기 연습", target_sentence, clean_spoken_2, False, err_type, hint_used=st.session_state.show_slash_hint)
+                                    log_attempt("국어", "띄어 읽기 연습", target_sentence, clean_spoken_2, False, err_type, hint_used=st.session_state.show_slash_hint, tts_used=st.session_state.k2_tts_used)
                                     
                                     st.session_state.show_slash_hint = True
                                     slashed_sentence = format_slash_hint(target_sentence)
@@ -625,7 +1226,152 @@ if mode == "학생용":
                     if st.button("🔄 다른 문장으로 바꾸기", key="skip_sentence_btn"):
                         st.session_state.k2_target = generate_sentence(st.session_state.k2_stage, exclude_sentence=target_sentence)
                         st.session_state.show_slash_hint = False
+                        st.session_state.k2_tts_used = False
                         st.session_state.k2_q_count += 1
+                        st.rerun()
+
+            # ------------------------------------------
+            # [국어 3] 긴 글(문단) 읽기 연습 (1학년 3문장 / 2학년 4문장)
+            # ------------------------------------------
+            elif korean_choice == "3. 긴 글(문단) 읽기 연습":
+                st.subheader("3. 교과서 긴 글(문단) 읽기 연습")
+                
+                para_options = [
+                    "1단계: 1학년 수준 짧은 문단 (3문장)",
+                    "2단계: 2학년 수준 긴 문단 (4문장)"
+                ]
+                selected_para_label = st.radio(
+                    "연습할 글의 길이를 선택하세요:",
+                    para_options,
+                    index=st.session_state.k3_stage - 1,
+                    horizontal=True
+                )
+                selected_para_stage = 1 if selected_para_label == para_options[0] else 2
+                
+                if selected_para_stage != st.session_state.k3_stage:
+                    st.session_state.k3_stage = selected_para_stage
+                    st.session_state.k3_target = generate_paragraph(selected_para_stage)
+                    st.session_state.k3_solved = False
+                    st.session_state.k3_last_spoken = ""
+                    st.session_state.k3_last_acc = 0.0
+                    st.session_state.k3_show_guide = False
+                    st.session_state.k3_tts_used = False
+                    st.session_state.k3_q_count += 1
+                    st.rerun()
+                
+                para_item = st.session_state.k3_target
+                sentences = para_item["sentences"]
+                full_paragraph = " ".join(sentences)
+                
+                st.caption(f"📚 관련 단원: **{para_item['unit']}** ({len(sentences)}문장)")
+                st.write("마침표(`.`)와 느낌표(`!`)에서 잠깐 숨을 고르며 글의 뜻을 생각하면서 끝까지 읽어보자!")
+                
+                # 지문 카드 표시 (가이드 켜짐 여부에 따라 문단형 / 문장별 끊어읽기형 전환)
+                if st.session_state.k3_show_guide:
+                    guided_lines = "<br>".join([f"<b>{idx+1}.</b> {format_slash_hint(s)}" for idx, s in enumerate(sentences)])
+                    st.markdown(
+                        f"<div style='background-color: #FFF9EB; border: 2px solid #F59E0B; border-radius: 16px; padding: 24px; font-size: 24px; line-height: 1.85; color: #1E293B; margin: 12px 0;'>{guided_lines}</div>",
+                        unsafe_allow_html=True
+                    )
+                    st.info("💡 문장 번호와 빗금(`/`) 표시를 따라 한 문장씩 차근차근 읽어보세요!")
+                else:
+                    st.markdown(
+                        f"<div style='background-color: #F8FAFC; border: 2px solid #CBD5E1; border-radius: 16px; padding: 24px; font-size: 25px; line-height: 1.85; color: #0F172A; margin: 12px 0;'>&nbsp;&nbsp;{full_paragraph}</div>",
+                        unsafe_allow_html=True
+                    )
+                
+                # 음성 자료 지원 + 끊어 읽기 도움선 버튼
+                btn_c1, btn_c2 = st.columns(2)
+                with btn_c1:
+                    if st.button("🔊 문단 전체 소리 들어보기", key=f"k3_tts_btn_{st.session_state.k3_q_count}", use_container_width=True):
+                        st.session_state.k3_tts_used = True
+                        play_tts_audio(full_paragraph)
+                with btn_c2:
+                    guide_label = "📖 원래 문단 모양으로 보기" if st.session_state.k3_show_guide else "✂️ 문장별 끊어 읽기 도움선 보기"
+                    if st.button(guide_label, key=f"k3_guide_btn_{st.session_state.k3_q_count}", use_container_width=True):
+                        st.session_state.k3_show_guide = not st.session_state.k3_show_guide
+                        st.rerun()
+                
+                st.write("")
+                
+                if st.session_state.k3_solved:
+                    if st.session_state.k3_last_spoken:
+                        st.info(f"🎤 학생이 읽은 내용: **{st.session_state.k3_last_spoken}**")
+                    st.balloons()
+                    st.success(f"🎉 와, 긴 문단을 끝까지 멋지게 읽었어요! (읽기 정확도: **{st.session_state.k3_last_acc}%**)")
+                    
+                    if st.button("➡️ 다음 문단 읽기 연습하기", type="primary", use_container_width=True):
+                        st.session_state.k3_target = generate_paragraph(st.session_state.k3_stage, exclude_text=full_paragraph)
+                        st.session_state.k3_solved = False
+                        st.session_state.k3_last_spoken = ""
+                        st.session_state.k3_last_acc = 0.0
+                        st.session_state.k3_show_guide = False
+                        st.session_state.k3_tts_used = False
+                        st.session_state.k3_q_count += 1
+                        st.rerun()
+                
+                else:
+                    st.info("👇 아래 녹음 버튼을 누른 뒤 **1초 후 빨간 불이 켜지면** 문단 전체를 천천히 읽고, 다 읽으면 끝내기 버튼을 눌러주세요!")
+                    
+                    audio_bytes_3 = render_waveform_mic(key=f"k_mic_3_{st.session_state.k3_q_count}")
+                    
+                    if audio_bytes_3:
+                        st.audio(audio_bytes_3, format="audio/wav")
+                        
+                        with st.spinner("AI 선생님이 문단 읽기를 듣고 분석하고 있어요... 🤖"):
+                            audio_file_3 = io.BytesIO(audio_bytes_3)
+                            audio_file_3.name = "record_3.wav"
+                            
+                            try:
+                                transcript_3 = client.audio.transcriptions.create(
+                                    model="whisper-1",
+                                    file=audio_file_3,
+                                    language="ko",
+                                    prompt=f"초등학교 1, 2학년 국어 교과서 문단 읽기 연습입니다. {full_paragraph}"
+                                )
+                                
+                                spoken_text_3 = transcript_3.text.strip()
+                                st.info(f"🎤 학생이 읽은 내용: **{spoken_text_3}**")
+                                
+                                acc, missed_words = evaluate_paragraph_reading(sentences, spoken_text_3)
+                                summary_q = f"[{para_item['unit']}] {sentences[0]} 외 {len(sentences)-1}문장"
+                                
+                                if acc >= 85.0:
+                                    log_attempt(
+                                        "국어", "긴 글(문단) 읽기", summary_q,
+                                        f"정확도 {acc}% ({spoken_text_3[:35]}...)", True, "없음",
+                                        hint_used=st.session_state.k3_show_guide, tts_used=st.session_state.k3_tts_used
+                                    )
+                                    st.session_state.k3_solved = True
+                                    st.session_state.k3_last_spoken = spoken_text_3
+                                    st.session_state.k3_last_acc = acc
+                                    st.rerun()
+                                else:
+                                    err_label = "문단 읽기 유창성·정확도 오류"
+                                    log_attempt(
+                                        "국어", "긴 글(문단) 읽기", summary_q,
+                                        f"정확도 {acc}% ({spoken_text_3[:35]}...)", False, err_label,
+                                        hint_used=st.session_state.k3_show_guide, tts_used=st.session_state.k3_tts_used
+                                    )
+                                    st.session_state.k3_show_guide = True
+                                    if missed_words:
+                                        sample_missed = ", ".join([f"**'{w}'**" for w in missed_words[:4]])
+                                        st.warning(f"💡 읽기 정확도가 **{acc}%**예요. {sample_missed} 부분을 빠뜨리거나 다르게 읽었어요. 위의 **문장별 끊어 읽기 도움선**을 보며 다시 도전해 볼까요?")
+                                    else:
+                                        st.warning(f"💡 읽기 정확도가 **{acc}%**예요. 위의 **문장별 끊어 읽기 도움선**을 보며 한 문장씩 또박또박 다시 읽어볼까요?")
+                                        
+                            except Exception as e:
+                                if "audio_too_short" in str(e):
+                                    st.warning("⚠️ 녹음된 소리가 너무 짧거나 마이크가 인식되지 않았어요. 마이크 상태를 확인해 주세요!")
+                                else:
+                                    st.error(f"❌ 시스템 오류가 발생했습니다: {e}")
+                                    
+                    st.write("")
+                    if st.button("🔄 다른 문단으로 바꾸기", key="skip_para_btn"):
+                        st.session_state.k3_target = generate_paragraph(st.session_state.k3_stage, exclude_text=full_paragraph)
+                        st.session_state.k3_show_guide = False
+                        st.session_state.k3_tts_used = False
+                        st.session_state.k3_q_count += 1
                         st.rerun()
 
         # ==========================================
@@ -959,7 +1705,7 @@ elif mode == "교사용":
                 
                 errs = grp[grp["결과"] == "오답"]["오류 유형"]
                 main_err = errs.value_counts().idxmax() if len(errs) > 0 else "오류 없음"
-                hints = len(grp[grp["힌트 사용"] == "사용"])
+                hints = len(grp[grp["힌트 사용"] != "미사용"])
                 
                 summary_rows.append({
                     "학년": g,
@@ -971,7 +1717,7 @@ elif mode == "교사용":
                     "국어 정답률": k_rate,
                     "수학 정답률": m_rate,
                     "주요 취약 오류": main_err,
-                    "힌트 사용": f"{hints}회"
+                    "도움 기능 활용": f"{hints}회"
                 })
             
             summary_df = pd.DataFrame(summary_rows)
@@ -1026,16 +1772,18 @@ elif mode == "교사용":
                     st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n입술 모양에 따른 단모음(`ㅗ/ㅜ`, `ㅏ/ㅓ`) 구별이 흔들리고 있습니다. 거울을 보며 입 모양 크기를 과장해 소리 내는 조음 훈련을 권장합니다.")
                 elif "받침" in top_kr_err:
                     st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n끝소리(종성)를 탈락시키고 모음으로만 발음하는 경향이 있습니다. 글자 끝에서 혀나 입술을 닫아 소리를 멈추는 연습이 필요합니다.")
+                elif "문단" in top_kr_err:
+                    st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n긴 문장을 연속해 읽을 때 시선 추적이나 호흡 조절이 흔들려 낱말을 건너뛰는 경향이 있습니다. 먼저 **음성 자료 듣기**로 전체 흐름을 익힌 뒤, 문장별 끊어 읽기 도움선을 보며 한 문장씩 따라 읽도록 지도해 주세요.")
                 else:
                     st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n조사나 어절 경계를 붙여 읽어 문장 의미 파악에 오류가 발생합니다. 빗금(`/`)이 표시된 2어절 문장부터 끊어 읽는 호흡 훈련을 진행해 주세요.")
             elif len(kr_df) > 0:
-                st.info("**[국어 지도 안내]** 현재까지 읽기 정확도가 매우 우수합니다. 3어절 문장 읽기 단계로 확장해 유창성을 길러주세요.")
+                st.info("**[국어 지도 안내]** 현재까지 읽기 정확도가 매우 우수합니다. 2학년 수준 4문장 문단 읽기로 확장해 읽기 유창성을 길러주세요.")
             else:
                 st.info("**[국어 지도 안내]** 국어 학습 기록이 쌓이면 맞춤형 지도 방안이 표시됩니다.")
                 
         with guide_col2:
             math_errors = math_df[math_df["결과"] == "오답"]
-            hint_used_cnt = len(math_df[math_df["힌트 사용"] == "사용"])
+            hint_used_cnt = len(math_df[math_df["힌트 사용"] != "미사용"])
             if len(math_errors) > 0:
                 top_math_err = math_errors["오류 유형"].value_counts().idxmax()
                 if "자릿수" in top_math_err or "십의 자리" in top_math_err:
@@ -1045,7 +1793,7 @@ elif mode == "교사용":
                 else:
                     st.warning(f"**[수학 집중 지도: {top_math_err}]**\n\n식은 바르게 세웠으나 수 세기 과정에서 일대일 대응 오류가 발생합니다. 현재 그림 힌트를 **{hint_used_cnt}회** 활용했으므로, 화면 속 그림을 하나씩 짚으며 세는 연습을 충분히 제공해 주세요.")
             elif len(math_df) > 0:
-                st.info(f"**[수학 지도 안내]** 수 크기 비교 및 문장제 식 세우기를 안정적으로 수행하고 있습니다. (그림 힌트 활용: {hint_used_cnt}회)")
+                st.info(f"**[수학 지도 안내]** 수 크기 비교 및 문장제 식 세우기를 안정적으로 수행하고 있습니다. (도움 기능 활용: {hint_used_cnt}회)")
             else:
                 st.info("**[수학 지도 안내]** 수학 학습 기록이 쌓이면 맞춤형 지도 방안이 표시됩니다.")
                 
