@@ -701,36 +701,153 @@ def evaluate_paragraph_reading(target_sentences, spoken_text):
 # 4. 수학 학습 데이터 (초등 1·2학년 교육과정 맞춤형)
 # ==========================================
 
-# [수학 1] 알맞은 말과 기호 찾기: 문장제 기반 수 크기 비교
-COMPARE_WORD_PROBLEMS_G1 = [
-    {"unit": "1학년 수학 · 9까지의 수 비교하기", "text": "사과 3개와 배 4개가 있습니다. 어느 것의 개수가 더 많나요?", "n1": 3, "n2": 4, "item1": "사과", "item2": "배"},
-    {"unit": "1학년 수학 · 9까지의 수 비교하기", "text": "연필 8자루와 지우개 5개가 있습니다. 두 수의 크기를 비교해 보세요.", "n1": 8, "n2": 5, "item1": "연필", "item2": "지우개"},
-    {"unit": "1학년 수학 · 9까지의 수 비교하기", "text": "강아지 6마리와 고양이 6마리가 있습니다. 두 동물의 수를 비교해 보세요.", "n1": 6, "n2": 6, "item1": "강아지", "item2": "고양이"},
-    {"unit": "1학년 수학 · 50까지의 수", "text": "구슬이 빨간 통에 14개, 파란 통에 19개 들어 있습니다. 어느 통에 구슬이 더 많나요?", "n1": 14, "n2": 19, "item1": "빨간 통", "item2": "파란 통"},
-    {"unit": "1학년 수학 · 50까지의 수", "text": "민준이는 딱지 27장, 서연이는 딱지 23장을 가지고 있습니다. 누가 더 많이 가지고 있나요?", "n1": 27, "n2": 23, "item1": "민준이", "item2": "서연이"},
-    {"unit": "1학년 수학 · 50까지의 수", "text": "꽃밭에 노란 꽃 32송이와 빨간 꽃 41송이가 피었습니다. 두 꽃의 수를 비교해 보세요.", "n1": 32, "n2": 41, "item1": "노란 꽃", "item2": "빨간 꽃"},
-    {"unit": "1학년 수학 · 100까지의 수", "text": "도서관에 동화책 65권과 그림책 58권이 있습니다. 어느 책이 더 많나요?", "n1": 65, "n2": 58, "item1": "동화책", "item2": "그림책"},
-    {"unit": "1학년 수학 · 100까지의 수", "text": "바구니에 귤 74개와 방울토마토 74개가 담겨 있습니다. 두 과일의 개수를 비교해 보세요.", "n1": 74, "n2": 74, "item1": "귤", "item2": "방울토마토"},
-    {"unit": "1학년 수학 · 100까지의 수", "text": "색종이가 초록색 83장, 노란색 89장 있습니다. 어느 색종이가 더 적은가요?", "n1": 83, "n2": 89, "item1": "초록색", "item2": "노란색"},
+# [수학 1] 알맞은 말과 기호 찾기: 교육과정 수 범위별 동적 문장제 생성기
+COMPARE_TEMPLATES_G1 = [
+    ("9까지의 수", "바구니에 사과 {n1}개와 배 {n2}개가 있습니다.", "어느 과일이 더 많나요?", "두 과일의 개수를 비교해 보세요."),
+    ("9까지의 수", "책상 위에 연필 {n1}자루와 지우개 {n2}개가 있습니다.", "어느 학용품이 더 적은가요?", "두 학용품의 수를 비교해 보세요."),
+    ("9까지의 수", "운동장에 강아지 {n1}마리와 고양이 {n2}마리가 있습니다.", "어느 동물이 더 많나요?", "두 동물의 수를 비교해 보세요."),
+    ("9까지의 수", "접시에 딸기 {n1}개와 귤 {n2}개가 놓여 있습니다.", "어느 과일이 더 적은가요?", "두 과일의 개수를 비교해 보세요."),
+    ("9까지의 수", "꽃병에 장미 {n1}송이와 튤립 {n2}송이가 꽂혀 있습니다.", "어느 꽃이 더 많나요?", "두 꽃의 송이 수를 비교해 보세요."),
+    ("9까지의 수", "민수는 사탕 {n1}개, 지수는 사탕 {n2}개를 가지고 있습니다.", "누가 더 많이 가지고 있나요?", "두 친구의 사탕 수를 비교해 보세요."),
+    ("50까지의 수", "구슬이 빨간 통에 {n1}개, 파란 통에 {n2}개 들어 있습니다.", "어느 통에 구슬이 더 많나요?", "두 통의 구슬 수를 비교해 보세요."),
+    ("50까지의 수", "서연이는 딱지 {n1}장, 도윤이는 딱지 {n2}장을 모았습니다.", "누가 더 많이 모았나요?", "두 친구의 딱지 수를 비교해 보세요."),
+    ("50까지의 수", "꽃밭에 나비 {n1}마리와 꿀벌 {n2}마리가 날아다닙니다.", "어느 곤충이 더 많은가요?", "두 곤충의 수를 비교해 보세요."),
+    ("50까지의 수", "상자 안에 초록 블록 {n1}개와 노란 블록 {n2}개가 있습니다.", "어느 블록이 더 적은가요?", "두 블록의 개수를 비교해 보세요."),
+    ("50까지의 수", "학급 문고에 동화책 {n1}권과 위인전 {n2}권이 있습니다.", "어느 책이 더 많나요?", "두 책의 권수를 비교해 보세요."),
+    ("50까지의 수", "하은이는 종이학 {n1}마리, 시우는 종이학 {n2}마리를 접었습니다.", "누가 더 많이 접었나요?", "두 친구의 종이학 수를 비교해 보세요."),
+    ("100까지의 수", "도서관 책꽂이에 그림책 {n1}권과 과학책 {n2}권이 있습니다.", "어느 책이 더 많나요?", "두 책의 권수를 비교해 보세요."),
+    ("100까지의 수", "과수원에서 오전에 귤 {n1}개, 오후에 귤 {n2}개를 땄습니다.", "언제 귤을 더 많이 땄나요?", "오전과 오후의 귤 수를 비교해 보세요."),
+    ("100까지의 수", "색종이가 하늘색 {n1}장, 분홍색 {n2}장 있습니다.", "어느 색종이가 더 적은가요?", "두 색종이의 장수를 비교해 보세요."),
+    ("100까지의 수", "농장에 병아리 {n1}마리와 오리 {n2}마리가 있습니다.", "어느 동물이 더 많은가요?", "두 동물의 수를 비교해 보세요."),
+    ("100까지의 수", "수족관에 금붕어 {n1}마리와 열대어 {n2}마리가 헤엄치고 있습니다.", "어느 물고기가 더 적은가요?", "두 물고기의 수를 비교해 보세요."),
+    ("100까지의 수", "지민이는 스티커 {n1}장, 현우는 스티커 {n2}장을 가지고 있습니다.", "누가 더 많이 가지고 있나요?", "두 친구의 스티커 수를 비교해 보세요."),
 ]
 
-COMPARE_WORD_PROBLEMS_G2 = [
-    {"unit": "2학년 수학 · 세 자리 수", "text": "학교 도서관에 과학책 345권과 역사책 412권이 있습니다. 어느 책이 더 많나요?", "n1": 345, "n2": 412, "item1": "과학책", "item2": "역사책"},
-    {"unit": "2학년 수학 · 세 자리 수", "text": "과수원에서 어제는 사과 580개, 오늘은 사과 530개를 땄습니다. 두 날의 사과 수를 비교해 보세요.", "n1": 580, "n2": 530, "item1": "어제", "item2": "오늘"},
-    {"unit": "2학년 수학 · 세 자리 수", "text": "줄넘기를 지훈이는 264번, 하은이는 269번 넘었습니다. 누가 더 많이 넘었나요?", "n1": 264, "n2": 269, "item1": "지훈이", "item2": "하은이"},
-    {"unit": "2학년 수학 · 세 자리 수", "text": "상자 가에는 블록 720개, 상자 나에는 블록 720개가 들어 있습니다. 두 상자의 블록 수를 비교해 보세요.", "n1": 720, "n2": 720, "item1": "상자 가", "item2": "상자 나"},
-    {"unit": "2학년 수학 · 네 자리 수", "text": "놀이공원에 토요일에는 2450명, 일요일에는 3120명이 방문했습니다. 어느 날에 사람이 더 많았나요?", "n1": 2450, "n2": 3120, "item1": "토요일", "item2": "일요일"},
-    {"unit": "2학년 수학 · 네 자리 수", "text": "문구점에 공책 1580권과 연필 1530자루가 있습니다. 두 학용품의 수를 비교해 보세요.", "n1": 1580, "n2": 1530, "item1": "공책", "item2": "연필"},
-    {"unit": "2학년 수학 · 네 자리 수", "text": "농장에 병아리 4090마리와 오리 4120마리가 있습니다. 어느 동물이 더 많은가요?", "n1": 4090, "n2": 4120, "item1": "병아리", "item2": "오리"},
-    {"unit": "2학년 수학 · 네 자리 수", "text": "마을 도서관에 6300권, 학교 도서관에 6300권의 책이 있습니다. 두 도서관의 책 수를 비교해 보세요.", "n1": 6300, "n2": 6300, "item1": "마을 도서관", "item2": "학교 도서관"},
+COMPARE_TEMPLATES_G2 = [
+    ("세 자리 수", "학교 도서관에 동화책 {n1}권과 과학책 {n2}권이 있습니다.", "어느 책이 더 많나요?", "두 책의 권수를 비교해 보세요."),
+    ("세 자리 수", "과수원에서 어제는 사과 {n1}개, 오늘은 사과 {n2}개를 땄습니다.", "언제 사과를 더 많이 땄나요?", "어제와 오늘의 사과 수를 비교해 보세요."),
+    ("세 자리 수", "줄넘기를 지훈이는 {n1}번, 하은이는 {n2}번 넘었습니다.", "누가 더 많이 넘었나요?", "두 친구의 줄넘기 횟수를 비교해 보세요."),
+    ("세 자리 수", "큰 상자에는 블록 {n1}개, 작은 상자에는 블록 {n2}개가 들어 있습니다.", "어느 상자에 블록이 더 적은가요?", "두 상자의 블록 수를 비교해 보세요."),
+    ("세 자리 수", "문구점에 공책 {n1}권과 스케치북 {n2}권이 있습니다.", "어느 학용품이 더 많나요?", "두 학용품의 수를 비교해 보세요."),
+    ("세 자리 수", "농장에 젖소 {n1}마리와 양 {n2}마리가 있습니다.", "어느 동물이 더 적은가요?", "두 동물의 수를 비교해 보세요."),
+    ("세 자리 수", "빵집에서 오전에는 식빵 {n1}개, 오후에는 식빵 {n2}개를 구웠습니다.", "언제 식빵을 더 많이 구웠나요?", "오전과 오후의 식빵 수를 비교해 보세요."),
+    ("세 자리 수", "미술실에 크레파스 {n1}자루와 색연필 {n2}자루가 있습니다.", "어느 미술 도구가 더 많은가요?", "두 미술 도구의 수를 비교해 보세요."),
+    ("세 자리 수", "연못에 잉어 {n1}마리와 붕어 {n2}마리가 살고 있습니다.", "어느 물고기가 더 많은가요?", "두 물고기의 수를 비교해 보세요."),
+    ("네 자리 수", "놀이공원에 토요일에는 {n1}명, 일요일에는 {n2}명이 방문했습니다.", "어느 날에 사람이 더 많았나요?", "토요일과 일요일의 방문객 수를 비교해 보세요."),
+    ("네 자리 수", "마을 도서관에 {n1}권, 학교 도서관에 {n2}권의 책이 있습니다.", "어느 도서관에 책이 더 많나요?", "두 도서관의 책 수를 비교해 보세요."),
+    ("네 자리 수", "양계장에 병아리 {n1}마리와 닭 {n2}마리가 있습니다.", "어느 동물이 더 적은가요?", "두 동물의 수를 비교해 보세요."),
+    ("네 자리 수", "박물관에 지난주에는 {n1}명, 이번 주에는 {n2}명이 다녀갔습니다.", "언제 관람객이 더 많았나요?", "지난주와 이번 주의 관람객 수를 비교해 보세요."),
+    ("네 자리 수", "공장에서 이번 달에 장난감 {n1}개, 지난달에 장난감 {n2}개를 만들었습니다.", "언제 장난감을 더 많이 만들었나요?", "이번 달과 지난달의 생산량을 비교해 보세요."),
+    ("네 자리 수", "수목원에 소나무 {n1}그루와 단풍나무 {n2}그루가 심어져 있습니다.", "어느 나무가 더 많은가요?", "두 나무의 그루 수를 비교해 보세요."),
+    ("네 자리 수", "체육관에 탁구공 {n1}개와 배드민턴 셔틀콕 {n2}개가 있습니다.", "어느 운동용품이 더 적은가요?", "두 운동용품의 수를 비교해 보세요."),
+    ("네 자리 수", "서점에 이번 주에 새 책 {n1}권, 지난주에 새 책 {n2}권이 들어왔습니다.", "언제 새 책이 더 많이 들어왔나요?", "이번 주와 지난주의 책 수를 비교해 보세요."),
+    ("네 자리 수", "축제에 첫째 날에는 {n1}명, 둘째 날에는 {n2}명이 참여했습니다.", "어느 날에 더 많이 참여했나요?", "첫째 날과 둘째 날의 참여자 수를 비교해 보세요."),
 ]
+
+def _generate_curriculum_number_pair(grade: str, unit_cat: str, rel: str):
+    """교육과정 단원과 목표 부등호(>, <, =)에 맞는 두 자연수 (n1, n2) 생성"""
+    if grade == "1학년":
+        if unit_cat == "9까지의 수":
+            a = random.randint(1, 9)
+            if rel == "=":
+                return a, a
+            b = random.choice([x for x in range(1, 10) if x != a])
+            hi, lo = max(a, b), min(a, b)
+            return (hi, lo) if rel == ">" else (lo, hi)
+        elif unit_cat == "50까지의 수":
+            a = random.randint(11, 50)
+            if rel == "=":
+                return a, a
+            if random.random() < 0.5:
+                tens = a // 10
+                low_b = max(10, tens * 10)
+                high_b = min(50, tens * 10 + 9)
+                cands = [x for x in range(low_b, high_b + 1) if x != a]
+                b = random.choice(cands) if cands else (a - 1 if a > 10 else a + 1)
+            else:
+                b = random.choice([x for x in range(10, 51) if x != a])
+            hi, lo = max(a, b), min(a, b)
+            return (hi, lo) if rel == ">" else (lo, hi)
+        else:  # 100까지의 수
+            a = random.randint(21, 99)
+            if rel == "=":
+                return a, a
+            mode = random.choice(["same_tens", "swapped_digits", "general"])
+            if mode == "swapped_digits" and (a // 10) != (a % 10) and (a % 10) >= 2:
+                b = (a % 10) * 10 + (a // 10)
+            elif mode == "same_tens":
+                tens = a // 10
+                cands = [x for x in range(tens * 10, tens * 10 + 10) if x != a]
+                b = random.choice(cands)
+            else:
+                b = random.choice([x for x in range(20, 100) if x != a])
+            hi, lo = max(a, b), min(a, b)
+            return (hi, lo) if rel == ">" else (lo, hi)
+    else:  # 2학년
+        if unit_cat == "세 자리 수":
+            a = random.randint(120, 989)
+            if rel == "=":
+                return a, a
+            pattern = random.choice(["diff_hundreds", "same_hundreds", "same_tens", "zero_trap"])
+            if pattern == "same_hundreds":
+                hu = a // 100
+                b = hu * 100 + random.randint(10, 99)
+                if b == a:
+                    b = hu * 100 + ((a % 100 + 15) % 90 + 10)
+            elif pattern == "same_tens":
+                prefix = a // 10
+                ones_cands = [d for d in range(1, 10) if d != (a % 10)]
+                b = prefix * 10 + random.choice(ones_cands)
+            elif pattern == "zero_trap":
+                hu = random.randint(2, 9)
+                d = random.randint(1, 9)
+                a, b = hu * 100 + d, hu * 100 + d * 10
+            else:
+                b = random.choice([x for x in range(110, 999) if (x // 100) != (a // 100)])
+            hi, lo = max(a, b), min(a, b)
+            return (hi, lo) if rel == ">" else (lo, hi)
+        else:  # 네 자리 수
+            a = random.randint(1200, 9800)
+            if rel == "=":
+                return a, a
+            pattern = random.choice(["diff_digits", "diff_thousands", "same_thousands", "same_hundreds", "zero_trap"])
+            if pattern == "diff_digits":
+                a = random.randint(750, 990)
+                b = random.randint(1050, 2400)
+            elif pattern == "same_thousands":
+                th = a // 1000
+                b = th * 1000 + random.randint(100, 950)
+                if b == a:
+                    b += 100
+            elif pattern == "same_hundreds":
+                prefix = a // 100
+                b = prefix * 100 + random.randint(10, 90)
+                if b == a:
+                    b += 10
+            elif pattern == "zero_trap":
+                th = random.randint(2, 8)
+                d = random.randint(1, 9)
+                a, b = th * 1000 + d * 10, th * 1000 + d * 100
+            else:
+                b = random.choice([x for x in range(1100, 9900) if (x // 1000) != (a // 1000)])
+            hi, lo = max(a, b), min(a, b)
+            return (hi, lo) if rel == ">" else (lo, hi)
 
 def generate_compare_word_problem(grade: str, exclude_text=None):
-    pool = COMPARE_WORD_PROBLEMS_G1 if grade == "1학년" else COMPARE_WORD_PROBLEMS_G2
+    templates = COMPARE_TEMPLATES_G1 if grade == "1학년" else COMPARE_TEMPLATES_G2
+    rel = random.choice([">", "<", "="])
     while True:
-        item = random.choice(pool)
-        if item["text"] != exclude_text:
-            return item
+        unit_cat, setup_tmpl, diff_q, eq_q = random.choice(templates)
+        n1, n2 = _generate_curriculum_number_pair(grade, unit_cat, rel)
+        q_part = eq_q if n1 == n2 else diff_q
+        text = f"{setup_tmpl.format(n1=n1, n2=n2)} {q_part}"
+        if text != exclude_text:
+            return {
+                "unit": f"{grade} 수학 · {unit_cat}",
+                "text": text,
+                "n1": n1,
+                "n2": n2,
+            }
 
 def get_place_compare_hint(n1: int, n2: int) -> str:
     """두 수의 자릿수별 비교 원리 설명 생성"""
@@ -794,7 +911,6 @@ def generate_read_number(grade: str, exclude_num=None):
     """1학년: 1~99 (두 자릿수 중심) / 2학년: 100~9999 (세 자리·네 자리 수)"""
     while True:
         if grade == "1학년":
-            # 85% 확률로 십의 자리·일의 자리가 모두 있는 두 자릿수(11~99) 출제
             if random.random() < 0.85:
                 tens = random.randint(1, 9)
                 ones = random.randint(1, 9)
@@ -802,12 +918,10 @@ def generate_read_number(grade: str, exclude_num=None):
             else:
                 num = random.choice([10, 20, 30, 40, 50, 60, 70, 80, 90, 5, 7, 8, 9])
         else:
-            # 2학년: 세 자리 수(50%) / 네 자리 수(50%, 0 포함 숫자 포함)
             if random.random() < 0.5:
                 num = random.randint(101, 999)
             else:
                 if random.random() < 0.45:
-                    # 0이 포함된 네 자리 수 (예: 2040, 3508, 4005)
                     th = random.randint(1, 9)
                     hu = random.choice([0, random.randint(1, 9)])
                     te = 0 if hu != 0 else random.randint(1, 9)
@@ -894,7 +1008,6 @@ def diagnose_reading_attempt(num: int, user_text: str, mode_type: str):
     relevant_labels = [p["label"] for p in places]
     if mode_type == "sino":
         all_labels = ["천의 자리", "백의 자리", "십의 자리", "일의 자리"]
-        # Check any non-zero place in target OR any place the user erroneously added (e.g., reading a 0 place)
         check_labels = [lbl for lbl in all_labels if expected_map.get(lbl, "") != "" or (parsed and parsed.get(lbl, "") != "")]
     else:
         all_labels = ["십의 자리", "일의 자리"]
@@ -904,7 +1017,6 @@ def diagnose_reading_attempt(num: int, user_text: str, mode_type: str):
         check_labels = relevant_labels
 
     if parsed is None:
-        # 형식 자체가 맞지 않는 경우 모든 유효 자릿수를 오류로 표시
         html_parts = []
         for p in places:
             exp_val = p["sino"] if mode_type == "sino" else p["native"]
@@ -916,7 +1028,6 @@ def diagnose_reading_attempt(num: int, user_text: str, mode_type: str):
     for lbl in check_labels:
         exp_chunk = expected_map.get(lbl, "")
         got_chunk = parsed.get(lbl, "")
-        # 해당 자릿수의 원래 숫자 찾기
         digit_val = next((p["digit"] for p in places if p["label"] == lbl), 0)
         if exp_chunk == got_chunk:
             html_parts.append(f"<span style='color: #16A34A; font-weight: 700;'>✔ {lbl}({digit_val} → {exp_chunk})</span>")
@@ -1022,7 +1133,7 @@ if "math_grade" not in st.session_state:
 
 # [수학 1] 문장제 수 크기 비교 상태
 if "m1_prob" not in st.session_state:
-    st.session_state.m1_prob = COMPARE_WORD_PROBLEMS_G1[0]
+    st.session_state.m1_prob = generate_compare_word_problem("1학년")
 if "m1_show_hint" not in st.session_state:
     st.session_state.m1_show_hint = False
 if "m1_solved" not in st.session_state:
@@ -1191,19 +1302,9 @@ if mode == "학생용":
                     unsafe_allow_html=True
                 )
                 
-                tts_c1, tts_c2 = st.columns(2)
-                with tts_c1:
-                    if st.button("🔊 글자 소리 들어보기", key=f"k1_tts_btn_{st.session_state.k1_q_count}", use_container_width=True):
-                        st.session_state.k1_tts_used = True
-                        play_tts_audio(target_word, speed=0.8)
-                with tts_c2:
-                    if st.button("🧩 글자 짜임별 소리 듣기 (초·중·종성)", key=f"k1_parts_btn_{st.session_state.k1_q_count}", use_container_width=True):
-                        st.session_state.k1_tts_used = True
-                        if t_jong:
-                            parts_desc = f"첫소리 {t_cho}, 가운뎃소리 {t_jung}, 받침 {t_jong}. 합치면, {target_word}"
-                        else:
-                            parts_desc = f"첫소리 {t_cho}, 가운뎃소리 {t_jung}. 합치면, {target_word}"
-                        play_tts_audio(parts_desc, speed=0.82)
+                if st.button("🔊 글자 소리 들어보기", key=f"k1_tts_btn_{st.session_state.k1_q_count}", use_container_width=True):
+                    st.session_state.k1_tts_used = True
+                    play_tts_audio(target_word, speed=0.8)
                 
                 st.write("")
                 
@@ -1880,7 +1981,6 @@ if mode == "학생용":
                 else:
                     st.write("세 자리·네 자리 수를 **천, 백, 십, 일** 자릿수에 맞게 한글로 읽어보자! (`0`이 있는 자리는 읽지 않아요)")
                 
-                # 큰 숫자 카드
                 st.markdown(
                     f"<div style='background-color: #F8FAFC; border: 2px solid #CBD5E1; border-radius: 16px; padding: 18px; margin: 10px 0;'>"
                     f"<h1 style='text-align: center; font-size: 88px; margin: 0; color: #0F172A; letter-spacing: 6px;'>{target_num}</h1>"
@@ -1888,7 +1988,6 @@ if mode == "학생용":
                     unsafe_allow_html=True
                 )
                 
-                # 🔊 음성 듣기 & 💡 힌트 보기 버튼 바
                 if target_num < 100:
                     b1, b2, b3 = st.columns(3)
                     with b1:
@@ -1916,7 +2015,6 @@ if mode == "학생용":
                             st.session_state.m3_show_hint = not st.session_state.m3_show_hint
                             st.rerun()
                 
-                # 💡 자릿수 쪼개기 힌트 카드
                 if st.session_state.m3_show_hint:
                     palette = {
                         "천의 자리": ("#F3E8FF", "#7E22CE"),
@@ -1941,7 +2039,6 @@ if mode == "학생용":
                 
                 st.write("")
                 
-                # 입력칸 구성 (100 미만: 2가지 읽기 입력칸 / 100 이상: 1가지 읽기 입력칸)
                 if target_num < 100:
                     in_c1, in_c2 = st.columns(2)
                     with in_c1:
@@ -1988,7 +2085,6 @@ if mode == "학생용":
                             else:
                                 c1 = r1.replace(" ", "")
                                 c2 = r2.replace(" ", "")
-                                # 두 칸에 각각 한자어·고유어 읽기를 바르게 적었는지 확인 (순서 바꿔 입력한 경우도 허용)
                                 if {c1, c2} == {sino_ans, native_ans}:
                                     log_attempt("수학", "숫자 읽기", str(target_num), f"{r1} / {r2}", True, "없음", hint_used=st.session_state.m3_show_hint, tts_used=st.session_state.m3_tts_used)
                                     st.session_state.m3_solved = True
