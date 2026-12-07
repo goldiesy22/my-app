@@ -8,6 +8,9 @@ import pandas as pd
 import tempfile
 import inspect
 import base64
+import struct
+import wave
+import math
 import os
 import re
 import io
@@ -119,7 +122,6 @@ RECORDER_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
-  // Streamlit Component 통신 헬퍼
   function sendToStreamlit(type, data) {
     window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
   }
@@ -142,7 +144,7 @@ RECORDER_HTML = """<!DOCTYPE html>
   const canvas = document.getElementById("waveCanvas");
   const ctx = canvas.getContext("2d");
 
-  let state = "idle"; // idle | warming | recording
+  let state = "idle";
   let audioCtx = null;
   let mediaStream = null;
   let analyser = null;
@@ -179,7 +181,6 @@ RECORDER_HTML = """<!DOCTYPE html>
 
     ctx.clearRect(0, 0, w, h);
 
-    // 중앙 기준선
     ctx.strokeStyle = "#E2E8F0";
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -187,7 +188,6 @@ RECORDER_HTML = """<!DOCTYPE html>
     ctx.lineTo(w, h / 2);
     ctx.stroke();
 
-    // 실시간 파형 선
     ctx.lineWidth = 3;
     ctx.strokeStyle = (state === "recording") ? "#EF4444" : "#F59E0B";
     ctx.beginPath();
@@ -280,7 +280,6 @@ RECORDER_HTML = """<!DOCTYPE html>
       processor = audioCtx.createScriptProcessor(4096, 1, 1);
       pcmChunks = [];
 
-      // 버튼 클릭 즉시 내부 녹음 버퍼링 시작
       processor.onaudioprocess = function(e) {
         if (state === "warming" || state === "recording") {
           const channelData = e.inputBuffer.getChannelData(0);
@@ -292,7 +291,6 @@ RECORDER_HTML = """<!DOCTYPE html>
       analyser.connect(processor);
       processor.connect(audioCtx.destination);
 
-      // 0~1초: 마이크 신호등 1초 지연 (노란색 준비 표시)
       state = "warming";
       card.className = "rec-card warming";
       led.className = "led warming";
@@ -302,7 +300,6 @@ RECORDER_HTML = """<!DOCTYPE html>
       actionBtn.textContent = "⏹️ 녹음 취소";
       drawLiveWave();
 
-      // 정확히 1초(1000ms) 후 빨간 불 점등
       warmTimer = setTimeout(function() {
         if (state !== "warming") return;
         state = "recording";
@@ -389,17 +386,17 @@ RECORDER_HTML = """<!DOCTYPE html>
 
 @st.cache_resource
 def get_waveform_recorder_component():
-    comp_dir = os.path.join(tempfile.gettempdir(), "kst_waveform_recorder_v1")
+    comp_dir = os.path.join(tempfile.gettempdir(), "kst_waveform_recorder_v2")
     os.makedirs(comp_dir, exist_ok=True)
     index_path = os.path.join(comp_dir, "index.html")
     with open(index_path, "w", encoding="utf-8") as f:
         f.write(RECORDER_HTML)
-    return components.declare_component("kst_waveform_recorder_v1", path=comp_dir)
+    return components.declare_component("kst_waveform_recorder_v2", path=comp_dir)
 
 waveform_recorder = get_waveform_recorder_component()
 
 def render_waveform_mic(key: str):
-    """새로운 녹음이 완료되었을 때만 WAV 바이트를 반환 (중복 처리 방지)"""
+    """새로운 녹음이 완료되었을 때만 WAV 바이트를 반환"""
     res = waveform_recorder(key=key, default=None)
     if isinstance(res, dict) and res.get("b64") and res.get("nonce"):
         nonce_key = f"_handled_nonce_{key}"
@@ -408,66 +405,108 @@ def render_waveform_mic(key: str):
             return base64.b64decode(res["b64"])
     return None
 
+def count_speech_bursts(wav_bytes: bytes, silence_sec_threshold: float = 0.55) -> int:
+    """녹음된 WAV 파형에서 긴 쉼(무음 구간)으로 나뉜 발화 덩어리 개수를 계산"""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+            samples = struct.unpack(f"<{len(frames)//2}h", frames)
+            if not samples:
+                return 0
+            
+            win = max(1, int(rate * 0.05))
+            energies = []
+            for i in range(0, len(samples), win):
+                chunk = samples[i:i+win]
+                rms = math.sqrt(sum(s * s for s in chunk) / len(chunk))
+                energies.append(rms)
+            
+            peak = max(energies) if energies else 0
+            if peak < 250:
+                return 0
+            
+            thresh = max(250.0, peak * 0.14)
+            active = [e > thresh for e in energies]
+            
+            if not any(active):
+                return 0
+            first_idx = active.index(True)
+            last_idx = len(active) - 1 - active[::-1].index(True)
+            trimmed = active[first_idx:last_idx+1]
+            
+            min_silence_windows = int(silence_sec_threshold / 0.05)
+            bursts = 1
+            silent_run = 0
+            for is_speech in trimmed:
+                if not is_speech:
+                    silent_run += 1
+                else:
+                    if silent_run >= min_silence_windows:
+                        bursts += 1
+                    silent_run = 0
+            return bursts
+    except Exception:
+        return 0
+
 # ==========================================
 # 0-2. 음성 자료 지원(TTS 읽어주기) 헬퍼
 # ==========================================
-def play_tts_audio(text_to_read: str):
+def play_tts_audio(text_to_read: str, speed: float = 0.82):
     """텍스트를 초등 저학년 속도에 맞춰 음성(MP3)으로 변환해 재생"""
     if "tts_cache" not in st.session_state:
         st.session_state.tts_cache = {}
     
-    if text_to_read not in st.session_state.tts_cache:
+    cache_key = f"{speed}:{text_to_read}"
+    if cache_key not in st.session_state.tts_cache:
         with st.spinner("🔊 선생님 목소리를 준비하고 있어요..."):
             speech = client.audio.speech.create(
                 model="tts-1",
                 voice="nova",
                 input=text_to_read,
-                speed=0.85
+                speed=speed
             )
-            st.session_state.tts_cache[text_to_read] = speech.content
+            st.session_state.tts_cache[cache_key] = speech.content
             
-    audio_bytes = st.session_state.tts_cache[text_to_read]
+    audio_bytes = st.session_state.tts_cache[cache_key]
     if "autoplay" in inspect.signature(st.audio).parameters:
         st.audio(audio_bytes, format="audio/mp3", autoplay=True)
     else:
         st.audio(audio_bytes, format="audio/mp3")
 
 # ==========================================
-# 1. 한 글자 읽기 데이터 (초·중·종성 및 출제 목록)
+# 1. 비슷한 글자 찾기 데이터 (초등 1·2학년 교과서 및 일상생활 한 글자 낱말 통합)
 # ==========================================
 CHOSUNG = ['ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ']
 JUNGSUNG = ['ㅏ', 'ㅐ', 'ㅑ', 'ㅒ', 'ㅓ', 'ㅔ', 'ㅕ', 'ㅖ', 'ㅗ', 'ㅘ', 'ㅙ', 'ㅚ', 'ㅛ', 'ㅜ', 'ㅝ', 'ㅞ', 'ㅟ', 'ㅠ', 'ㅡ', 'ㅢ', 'ㅣ']
 JONGSUNG = ['', 'ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ']
 
-# 1단계용: 쌍자음 제외 기본 자음 14개 + 이중모음 제외 기본 단모음 6개
-BASIC_CHO = ['ㄱ', 'ㄴ', 'ㄷ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅅ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ']
-BASIC_JUNG = ['ㅏ', 'ㅓ', 'ㅗ', 'ㅜ', 'ㅡ', 'ㅣ']
-
-# 2단계용: 실제 존재하며 글자 그대로 소리 나는(받침 ㄱ, ㄴ, ㄹ, ㅁ, ㅂ, ㅇ) 단음절 목록
-STAGE2_WORDS = [
-    "강", "공", "국", "글", "김", "길", "꿈", "눈", "달", "돌",
-    "동", "말", "물", "문", "발", "밤", "밥", "방", "별", "봄",
-    "북", "불", "산", "상", "섬", "손", "송", "술", "실", "집",
-    "책", "창", "춤", "콩", "탑", "팔", "풀", "학", "힘", "곰",
-    "굴", "금", "돈", "등", "땀", "땅", "떡", "목", "몸", "벽",
-    "병", "빵", "성", "약", "양", "왕", "용", "원", "월", "입",
-    "종", "줄"
+SINGLE_CHAR_WORDS = [
+    # 받침 없는 한 글자 낱말
+    "개", "게", "귀", "나", "너", "뒤", "무", "배", "벼", "비",
+    "새", "소", "시", "자", "쥐", "차", "코", "키", "파", "해", "혀",
+    # 받침 있는 한 글자 낱말
+    "강", "곰", "공", "국", "글", "김", "길", "꿈", "꽃", "눈",
+    "달", "닭", "돌", "땅", "떡", "말", "몸", "물", "문", "발",
+    "밤", "밥", "방", "뱀", "별", "병", "봄", "북", "불", "빵",
+    "산", "상", "섬", "손", "숲", "실", "약", "양", "옷", "왕",
+    "입", "집", "창", "책", "춤", "컵", "콩", "탑", "팔", "풀",
+    "흙", "힘"
 ]
 
-def generate_word(stage, exclude_word=None):
-    """단계에 맞는 랜덤 글자를 생성하되 직전 글자와 겹치지 않게 반환"""
+def generate_word(exclude_word=None):
+    """교과서·실생활 한 글자 낱말 목록에서 직전 글자와 겹치지 않게 랜덤 반환"""
     while True:
-        if stage == 1:
-            cho = random.choice(BASIC_CHO)
-            jung = random.choice(BASIC_JUNG)
-            cho_idx = CHOSUNG.index(cho)
-            jung_idx = JUNGSUNG.index(jung)
-            word = chr(0xAC00 + (cho_idx * 21 + jung_idx) * 28)
-        else:
-            word = random.choice(STAGE2_WORDS)
-        
+        word = random.choice(SINGLE_CHAR_WORDS)
         if word != exclude_word:
             return word
+
+def decompose_syllable(char: str):
+    code = ord(char) - 0xAC00
+    cho = CHOSUNG[code // 588]
+    jung = JUNGSUNG[(code % 588) // 28]
+    jong = JONGSUNG[code % 28]
+    return cho, jung, jong
 
 # ==========================================
 # 2. 띄어 읽기 연습 데이터 (초등 1~2학년 수준 2어절 / 3어절)
@@ -509,7 +548,6 @@ SENTENCES_3_EOJEOL = [
 ]
 
 def generate_sentence(stage, exclude_sentence=None):
-    """2어절 또는 3어절 랜덤 문장을 생성하되 직전 문장과 겹치지 않게 반환"""
     pool = SENTENCES_2_EOJEOL if stage == 1 else SENTENCES_3_EOJEOL
     while True:
         sentence = random.choice(pool)
@@ -517,15 +555,21 @@ def generate_sentence(stage, exclude_sentence=None):
             return sentence
 
 def format_slash_hint(sentence):
-    """문장의 어절 사이에 빗금(/)을 자동으로 삽입하여 반환"""
+    """문장의 의미단위(어절) 사이에 빗금(/)을 삽입하여 반환"""
     end_punct = sentence[-1] if sentence[-1] in [".", "!", "?"] else ""
     body = sentence[:-1] if end_punct else sentence
     return " / ".join(body.split()) + end_punct
 
+def format_phrased_tts_text(sentence):
+    """TTS가 의미단위(어절)마다 실제로 숨을 고르며 끊어 읽도록 쉼표 간격 부여"""
+    end_punct = sentence[-1] if sentence[-1] in [".", "!", "?"] else "."
+    body = sentence[:-1] if sentence[-1] in [".", "!", "?"] else sentence
+    return ", ".join(body.split()) + end_punct
+
 # ==========================================
-# 2-2. 교과서 긴 글(문단) 읽기 데이터 (1학년 3문장 / 2학년 4문장)
+# 3. 긴 글 읽기 연습 데이터 (1단계: 짧은 문단 / 2단계: 긴 문단)
 # ==========================================
-PARAGRAPHS_GRADE1 = [
+PARAGRAPHS_SHORT = [
     {
         "unit": "1학년 국어 · 나와 가족",
         "sentences": [
@@ -568,7 +612,7 @@ PARAGRAPHS_GRADE1 = [
     }
 ]
 
-PARAGRAPHS_GRADE2 = [
+PARAGRAPHS_LONG = [
     {
         "unit": "2학년 국어 · 겪은 일 나타내기",
         "sentences": [
@@ -617,8 +661,7 @@ PARAGRAPHS_GRADE2 = [
 ]
 
 def generate_paragraph(stage, exclude_text=None):
-    """1단계(3문장) 또는 2단계(4문장) 문단 데이터를 랜덤 반환"""
-    pool = PARAGRAPHS_GRADE1 if stage == 1 else PARAGRAPHS_GRADE2
+    pool = PARAGRAPHS_SHORT if stage == 1 else PARAGRAPHS_LONG
     while True:
         item = random.choice(pool)
         full_text = " ".join(item["sentences"])
@@ -629,7 +672,6 @@ def normalize_korean_only(text: str) -> str:
     return re.sub(r"[^가-힣0-9]", "", text)
 
 def evaluate_paragraph_reading(target_sentences, spoken_text):
-    """문단 전체 음절 정확도 및 누락·오독 어절 분석"""
     target_full = " ".join(target_sentences)
     norm_target = normalize_korean_only(target_full)
     norm_spoken = normalize_korean_only(spoken_text)
@@ -640,7 +682,6 @@ def evaluate_paragraph_reading(target_sentences, spoken_text):
     ratio = SequenceMatcher(None, norm_target, norm_spoken).ratio()
     accuracy = round(ratio * 100, 1)
     
-    # 어절 단위 누락/오독 탐지
     target_words = [re.sub(r"[^\w가-힣]", "", w) for w in target_full.split()]
     spoken_words = [re.sub(r"[^\w가-힣]", "", w) for w in spoken_text.split()]
     
@@ -650,7 +691,6 @@ def evaluate_paragraph_reading(target_sentences, spoken_text):
             continue
         if tw in spoken_words or tw in norm_spoken:
             continue
-        # 유사한 어절이 있는지 확인
         best_sim = max([SequenceMatcher(None, tw, sw).ratio() for sw in spoken_words], default=0.0)
         if best_sim < 0.7:
             missing_or_wrong.append(tw)
@@ -658,70 +698,249 @@ def evaluate_paragraph_reading(target_sentences, spoken_text):
     return accuracy, missing_or_wrong
 
 # ==========================================
-# 3. 수학 학습 데이터 (크기 비교 및 문장제)
+# 4. 수학 학습 데이터 (초등 1·2학년 교육과정 맞춤형)
 # ==========================================
-def generate_compare_numbers(stage, exclude_pair=None):
-    """단계별 두 숫자 생성 (1: 한 자릿수끼리, 2: 한/두 자릿수 혼합, 3: 두 자릿수끼리)"""
-    while True:
-        if stage == 1:
-            a = random.randint(1, 9)
-            b = a if random.random() < 0.15 else random.randint(1, 9)
-        elif stage == 2:
-            one_digit = random.randint(1, 9)
-            two_digit = random.randint(10, 99)
-            if random.choice([True, False]):
-                a, b = one_digit, two_digit
-            else:
-                a, b = two_digit, one_digit
-        else:
-            if random.random() < 0.5:
-                tens = random.randint(1, 9)
-                a = tens * 10 + random.randint(0, 9)
-                b = tens * 10 + random.randint(0, 9)
-            else:
-                a = random.randint(10, 99)
-                b = random.randint(10, 99)
-        
-        if (a, b) != exclude_pair:
-            return (a, b)
 
-WORD_PROBLEMS = [
-    {"text": "사과가 3개, 배가 2개 있습니다. 모두 몇 개일까요?", "n1": 3, "op": "+", "n2": 2, "ans": 5, "e1": "🍎", "e2": "🍐"},
-    {"text": "딸기가 4개, 바나나가 5개 있습니다. 과일은 모두 몇 개일까요?", "n1": 4, "op": "+", "n2": 5, "ans": 9, "e1": "🍓", "e2": "🍌"},
-    {"text": "강아지 2마리와 고양이 4마리가 놀고 있습니다. 동물은 모두 몇 마리일까요?", "n1": 2, "op": "+", "n2": 4, "ans": 6, "e1": "🐶", "e2": "🐱"},
-    {"text": "빨간 풍선 5개와 파란 풍선 3개가 있습니다. 풍선은 모두 몇 개일까요?", "n1": 5, "op": "+", "n2": 3, "ans": 8, "e1": "🎈", "e2": "🔵"},
-    {"text": "연필이 6자루, 공책이 2권 있습니다. 학용품은 모두 몇 개일까요?", "n1": 6, "op": "+", "n2": 2, "ans": 8, "e1": "✏️", "e2": "📒"},
-    {"text": "병아리 4마리가 있었는데 3마리가 더 왔습니다. 병아리는 모두 몇 마리일까요?", "n1": 4, "op": "+", "n2": 3, "ans": 7, "e1": "🐤", "e2": "🐤"},
-    {"text": "축구공이 3개, 농구공이 3개 있습니다. 공은 모두 몇 개일까요?", "n1": 3, "op": "+", "n2": 3, "ans": 6, "e1": "⚽", "e2": "🏀"},
-    {"text": "사탕이 6개 있었습니다. 그중에서 2개를 먹었습니다. 남은 사탕은 몇 개일까요?", "n1": 6, "op": "-", "n2": 2, "ans": 4, "e1": "🍬", "e2": "🍬"},
-    {"text": "주차장에 자동차가 7대 있었습니다. 3대가 떠났다면 남은 자동차는 몇 대일까요?", "n1": 7, "op": "-", "n2": 3, "ans": 4, "e1": "🚗", "e2": "🚗"},
-    {"text": "쿠키가 8개 있었습니다. 동생에게 5개를 주었습니다. 남은 쿠키는 몇 개일까요?", "n1": 8, "op": "-", "n2": 5, "ans": 3, "e1": "🍪", "e2": "🍪"},
-    {"text": "꽃밭에 나비가 5마리 앉아 있었습니다. 2마리가 날아갔습니다. 남은 나비는 몇 마리일까요?", "n1": 5, "op": "-", "n2": 2, "ans": 3, "e1": "🦋", "e2": "🦋"},
-    {"text": "토끼가 당근 9개를 가지고 있었습니다. 4개를 먹었다면 남은 당근은 몇 개일까요?", "n1": 9, "op": "-", "n2": 4, "ans": 5, "e1": "🥕", "e2": "🥕"},
-    {"text": "초콜릿이 7개, 사탕이 4개 있습니다. 초콜릿이 사탕보다 몇 개 더 많을까요?", "n1": 7, "op": "-", "n2": 4, "ans": 3, "e1": "🍫", "e2": "🍬"},
-    {"text": "귤이 8개, 복숭아가 3개 있습니다. 귤이 복숭아보다 몇 개 더 많을까요?", "n1": 8, "op": "-", "n2": 3, "ans": 5, "e1": "🍊", "e2": "🍑"}
+# [수학 1] 알맞은 말과 기호 찾기: 문장제 기반 수 크기 비교
+COMPARE_WORD_PROBLEMS_G1 = [
+    {"unit": "1학년 수학 · 9까지의 수 비교하기", "text": "사과 3개와 배 4개가 있습니다. 어느 것의 개수가 더 많나요?", "n1": 3, "n2": 4, "item1": "사과", "item2": "배"},
+    {"unit": "1학년 수학 · 9까지의 수 비교하기", "text": "연필 8자루와 지우개 5개가 있습니다. 두 수의 크기를 비교해 보세요.", "n1": 8, "n2": 5, "item1": "연필", "item2": "지우개"},
+    {"unit": "1학년 수학 · 9까지의 수 비교하기", "text": "강아지 6마리와 고양이 6마리가 있습니다. 두 동물의 수를 비교해 보세요.", "n1": 6, "n2": 6, "item1": "강아지", "item2": "고양이"},
+    {"unit": "1학년 수학 · 50까지의 수", "text": "구슬이 빨간 통에 14개, 파란 통에 19개 들어 있습니다. 어느 통에 구슬이 더 많나요?", "n1": 14, "n2": 19, "item1": "빨간 통", "item2": "파란 통"},
+    {"unit": "1학년 수학 · 50까지의 수", "text": "민준이는 딱지 27장, 서연이는 딱지 23장을 가지고 있습니다. 누가 더 많이 가지고 있나요?", "n1": 27, "n2": 23, "item1": "민준이", "item2": "서연이"},
+    {"unit": "1학년 수학 · 50까지의 수", "text": "꽃밭에 노란 꽃 32송이와 빨간 꽃 41송이가 피었습니다. 두 꽃의 수를 비교해 보세요.", "n1": 32, "n2": 41, "item1": "노란 꽃", "item2": "빨간 꽃"},
+    {"unit": "1학년 수학 · 100까지의 수", "text": "도서관에 동화책 65권과 그림책 58권이 있습니다. 어느 책이 더 많나요?", "n1": 65, "n2": 58, "item1": "동화책", "item2": "그림책"},
+    {"unit": "1학년 수학 · 100까지의 수", "text": "바구니에 귤 74개와 방울토마토 74개가 담겨 있습니다. 두 과일의 개수를 비교해 보세요.", "n1": 74, "n2": 74, "item1": "귤", "item2": "방울토마토"},
+    {"unit": "1학년 수학 · 100까지의 수", "text": "색종이가 초록색 83장, 노란색 89장 있습니다. 어느 색종이가 더 적은가요?", "n1": 83, "n2": 89, "item1": "초록색", "item2": "노란색"},
 ]
 
-def generate_word_problem(exclude_text=None):
-    """직전 문제와 겹치지 않게 문장제 문제를 랜덤 반환"""
+COMPARE_WORD_PROBLEMS_G2 = [
+    {"unit": "2학년 수학 · 세 자리 수", "text": "학교 도서관에 과학책 345권과 역사책 412권이 있습니다. 어느 책이 더 많나요?", "n1": 345, "n2": 412, "item1": "과학책", "item2": "역사책"},
+    {"unit": "2학년 수학 · 세 자리 수", "text": "과수원에서 어제는 사과 580개, 오늘은 사과 530개를 땄습니다. 두 날의 사과 수를 비교해 보세요.", "n1": 580, "n2": 530, "item1": "어제", "item2": "오늘"},
+    {"unit": "2학년 수학 · 세 자리 수", "text": "줄넘기를 지훈이는 264번, 하은이는 269번 넘었습니다. 누가 더 많이 넘었나요?", "n1": 264, "n2": 269, "item1": "지훈이", "item2": "하은이"},
+    {"unit": "2학년 수학 · 세 자리 수", "text": "상자 가에는 블록 720개, 상자 나에는 블록 720개가 들어 있습니다. 두 상자의 블록 수를 비교해 보세요.", "n1": 720, "n2": 720, "item1": "상자 가", "item2": "상자 나"},
+    {"unit": "2학년 수학 · 네 자리 수", "text": "놀이공원에 토요일에는 2450명, 일요일에는 3120명이 방문했습니다. 어느 날에 사람이 더 많았나요?", "n1": 2450, "n2": 3120, "item1": "토요일", "item2": "일요일"},
+    {"unit": "2학년 수학 · 네 자리 수", "text": "문구점에 공책 1580권과 연필 1530자루가 있습니다. 두 학용품의 수를 비교해 보세요.", "n1": 1580, "n2": 1530, "item1": "공책", "item2": "연필"},
+    {"unit": "2학년 수학 · 네 자리 수", "text": "농장에 병아리 4090마리와 오리 4120마리가 있습니다. 어느 동물이 더 많은가요?", "n1": 4090, "n2": 4120, "item1": "병아리", "item2": "오리"},
+    {"unit": "2학년 수학 · 네 자리 수", "text": "마을 도서관에 6300권, 학교 도서관에 6300권의 책이 있습니다. 두 도서관의 책 수를 비교해 보세요.", "n1": 6300, "n2": 6300, "item1": "마을 도서관", "item2": "학교 도서관"},
+]
+
+def generate_compare_word_problem(grade: str, exclude_text=None):
+    pool = COMPARE_WORD_PROBLEMS_G1 if grade == "1학년" else COMPARE_WORD_PROBLEMS_G2
     while True:
-        prob = random.choice(WORD_PROBLEMS)
+        item = random.choice(pool)
+        if item["text"] != exclude_text:
+            return item
+
+def get_place_compare_hint(n1: int, n2: int) -> str:
+    """두 수의 자릿수별 비교 원리 설명 생성"""
+    if len(str(n1)) != len(str(n2)):
+        return f"**{n1}**은(는) {len(str(n1))}자리 수이고, **{n2}**은(는) {len(str(n2))}자리 수예요. 자릿수가 많은 쪽이 더 큽니다!"
+    if n1 == n2:
+        return f"**{n1}**과(와) **{n2}**은(는) 모든 자리의 숫자가 같으므로 크기가 **같아요(=)**!"
+    
+    place_names = ["일의 자리", "십의 자리", "백의 자리", "천의 자리"]
+    s1, s2 = str(n1), str(n2)
+    length = len(s1)
+    for idx in range(length):
+        if s1[idx] != s2[idx]:
+            p_name = place_names[length - 1 - idx]
+            bigger = n1 if int(s1[idx]) > int(s2[idx]) else n2
+            return f"가장 높은 자리부터 차례대로 비교하면 **{p_name}** 숫자(`{s1[idx]}`와 `{s2[idx]}`)가 달라요! 따라서 **{bigger}**이(가) 더 큽니다."
+    return ""
+
+# [수학 2] 차근차근 식 세우기: 1학년(덧셈·뺄셈) / 2학년(곱셈구구 중심 + 덧셈·뺄셈)
+WORD_PROBLEMS_G1 = [
+    {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "사과가 3개, 배가 2개 있습니다. 모두 몇 개일까요?", "n1": 3, "op": "+", "n2": 2, "ans": 5, "e1": "🍎", "e2": "🍐"},
+    {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "딸기가 4개, 바나나가 5개 있습니다. 과일은 모두 몇 개일까요?", "n1": 4, "op": "+", "n2": 5, "ans": 9, "e1": "🍓", "e2": "🍌"},
+    {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "강아지 2마리와 고양이 4마리가 놀고 있습니다. 동물은 모두 몇 마리일까요?", "n1": 2, "op": "+", "n2": 4, "ans": 6, "e1": "🐶", "e2": "🐱"},
+    {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "빨간 풍선 5개와 파란 풍선 3개가 있습니다. 풍선은 모두 몇 개일까요?", "n1": 5, "op": "+", "n2": 3, "ans": 8, "e1": "🎈", "e2": "🔵"},
+    {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "연필이 6자루, 공책이 2권 있습니다. 학용품은 모두 몇 개일까요?", "n1": 6, "op": "+", "n2": 2, "ans": 8, "e1": "✏️", "e2": "📒"},
+    {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "병아리 4마리가 있었는데 3마리가 더 왔습니다. 병아리는 모두 몇 마리일까요?", "n1": 4, "op": "+", "n2": 3, "ans": 7, "e1": "🐤", "e2": "🐤"},
+    {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "사탕이 6개 있었습니다. 그중에서 2개를 먹었습니다. 남은 사탕은 몇 개일까요?", "n1": 6, "op": "-", "n2": 2, "ans": 4, "e1": "🍬", "e2": "🍬"},
+    {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "주차장에 자동차가 7대 있었습니다. 3대가 떠났다면 남은 자동차는 몇 대일까요?", "n1": 7, "op": "-", "n2": 3, "ans": 4, "e1": "🚗", "e2": "🚗"},
+    {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "쿠키가 8개 있었습니다. 동생에게 5개를 주었습니다. 남은 쿠키는 몇 개일까요?", "n1": 8, "op": "-", "n2": 5, "ans": 3, "e1": "🍪", "e2": "🍪"},
+    {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "토끼가 당근 9개를 가지고 있었습니다. 4개를 먹었다면 남은 당근은 몇 개일까요?", "n1": 9, "op": "-", "n2": 4, "ans": 5, "e1": "🥕", "e2": "🥕"},
+    {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "초콜릿이 7개, 사탕이 4개 있습니다. 초콜릿이 사탕보다 몇 개 더 많을까요?", "n1": 7, "op": "-", "n2": 4, "ans": 3, "e1": "🍫", "e2": "🍬"},
+]
+
+WORD_PROBLEMS_G2 = [
+    {"unit": "2학년 수학 · 곱셈구구 (2단)", "text": "접시 4개에 사과가 2개씩 담겨 있습니다. 사과는 모두 몇 개일까요?", "n1": 2, "op": "×", "n2": 4, "ans": 8, "e1": "🍎", "e2": "🍎"},
+    {"unit": "2학년 수학 · 곱셈구구 (3단)", "text": "바구니 3개에 딸기가 3개씩 들어 있습니다. 딸기는 모두 몇 개일까요?", "n1": 3, "op": "×", "n2": 3, "ans": 9, "e1": "🍓", "e2": "🍓"},
+    {"unit": "2학년 수학 · 곱셈구구 (3단)", "text": "세발자전거 4대의 바퀴는 모두 몇 개일까요? (자전거 1대에 바퀴 3개)", "n1": 3, "op": "×", "n2": 4, "ans": 12, "e1": "🛞", "e2": "🛞"},
+    {"unit": "2학년 수학 · 곱셈구구 (4단)", "text": "자동차 3대의 바퀴는 모두 몇 개일까요? (자동차 1대에 바퀴 4개)", "n1": 4, "op": "×", "n2": 3, "ans": 12, "e1": "🚗", "e2": "🚗"},
+    {"unit": "2학년 수학 · 곱셈구구 (5단)", "text": "한 줄에 병아리가 5마리씩 4줄 서 있습니다. 병아리는 모두 몇 마리일까요?", "n1": 5, "op": "×", "n2": 4, "ans": 20, "e1": "🐤", "e2": "🐤"},
+    {"unit": "2학년 수학 · 곱셈구구 (6단)", "text": "상자 3개에 쿠키가 6개씩 들어 있습니다. 쿠키는 모두 몇 개일까요?", "n1": 6, "op": "×", "n2": 3, "ans": 18, "e1": "🍪", "e2": "🍪"},
+    {"unit": "2학년 수학 · 곱셈구구 (7단)", "text": "일주일은 7일입니다. 3주일은 모두 며칠일까요?", "n1": 7, "op": "×", "n2": 3, "ans": 21, "e1": "📅", "e2": "📅"},
+    {"unit": "2학년 수학 · 곱셈구구 (8단)", "text": "문어 2마리의 다리는 모두 몇 개일까요? (문어 1마리에 다리 8개)", "n1": 8, "op": "×", "n2": 2, "ans": 16, "e1": "🐙", "e2": "🐙"},
+    {"unit": "2학년 수학 · 곱셈구구 (9단)", "text": "한 봉지에 사탕이 9개씩 2봉지 있습니다. 사탕은 모두 몇 개일까요?", "n1": 9, "op": "×", "n2": 2, "ans": 18, "e1": "🍬", "e2": "🍬"},
+    {"unit": "2학년 수학 · 덧셈과 뺄셈", "text": "구슬이 8개 있었는데 친구에게 5개를 더 받았습니다. 구슬은 모두 몇 개일까요?", "n1": 8, "op": "+", "n2": 5, "ans": 13, "e1": "🔵", "e2": "🔵"},
+    {"unit": "2학년 수학 · 덧셈과 뺄셈", "text": "연필이 9자루 있었습니다. 그중에서 4자루를 동생에게 주었습니다. 남은 연필은 몇 자루일까요?", "n1": 9, "op": "-", "n2": 4, "ans": 5, "e1": "✏️", "e2": "✏️"},
+]
+
+def generate_word_problem(grade: str, exclude_text=None):
+    pool = WORD_PROBLEMS_G1 if grade == "1학년" else WORD_PROBLEMS_G2
+    while True:
+        prob = random.choice(pool)
         if prob["text"] != exclude_text:
             return prob
 
+# [수학 3] 숫자 읽기 (한자어 수 읽기 + 고유어 수 읽기 및 자릿수별 오류 진단)
+SINO_DIGITS = ["", "일", "이", "삼", "사", "오", "육", "칠", "팔", "구"]
+NATIVE_ONES = ["", "하나", "둘", "셋", "넷", "다섯", "여섯", "일곱", "여덟", "아홉"]
+NATIVE_TENS = ["", "열", "스물", "서른", "마흔", "쉰", "예순", "일흔", "여든", "아흔"]
+
+def generate_read_number(grade: str, exclude_num=None):
+    """1학년: 1~99 (두 자릿수 중심) / 2학년: 100~9999 (세 자리·네 자리 수)"""
+    while True:
+        if grade == "1학년":
+            # 85% 확률로 십의 자리·일의 자리가 모두 있는 두 자릿수(11~99) 출제
+            if random.random() < 0.85:
+                tens = random.randint(1, 9)
+                ones = random.randint(1, 9)
+                num = tens * 10 + ones
+            else:
+                num = random.choice([10, 20, 30, 40, 50, 60, 70, 80, 90, 5, 7, 8, 9])
+        else:
+            # 2학년: 세 자리 수(50%) / 네 자리 수(50%, 0 포함 숫자 포함)
+            if random.random() < 0.5:
+                num = random.randint(101, 999)
+            else:
+                if random.random() < 0.45:
+                    # 0이 포함된 네 자리 수 (예: 2040, 3508, 4005)
+                    th = random.randint(1, 9)
+                    hu = random.choice([0, random.randint(1, 9)])
+                    te = 0 if hu != 0 else random.randint(1, 9)
+                    on = random.randint(0, 9)
+                    num = th * 1000 + hu * 100 + te * 10 + on
+                else:
+                    num = random.randint(1001, 9999)
+        if num != exclude_num:
+            return num
+
+def get_place_readings(num: int):
+    """숫자를 천·백·십·일의 자리별로 분해하여 한자어·고유어 읽기 반환"""
+    thousands = num // 1000
+    hundreds = (num % 1000) // 100
+    tens = (num % 100) // 10
+    ones = num % 10
+
+    places = []
+    if thousands > 0:
+        sino_th = "천" if thousands == 1 else f"{SINO_DIGITS[thousands]}천"
+        places.append({"label": "천의 자리", "digit": thousands, "val": thousands * 1000, "sino": sino_th, "native": None})
+    if hundreds > 0:
+        sino_hu = "백" if hundreds == 1 else f"{SINO_DIGITS[hundreds]}백"
+        places.append({"label": "백의 자리", "digit": hundreds, "val": hundreds * 100, "sino": sino_hu, "native": None})
+    if tens > 0:
+        sino_te = "십" if tens == 1 else f"{SINO_DIGITS[tens]}십"
+        nat_te = NATIVE_TENS[tens] if num < 100 else None
+        places.append({"label": "십의 자리", "digit": tens, "val": tens * 10, "sino": sino_te, "native": nat_te})
+    if ones > 0:
+        sino_on = SINO_DIGITS[ones]
+        nat_on = NATIVE_ONES[ones] if num < 100 else None
+        places.append({"label": "일의 자리", "digit": ones, "val": ones, "sino": sino_on, "native": nat_on})
+    return places
+
+def format_full_readings(num: int):
+    places = get_place_readings(num)
+    sino_full = "".join(p["sino"] for p in places)
+    if num < 100:
+        native_full = "".join(p["native"] for p in places if p["native"])
+        return sino_full, native_full
+    return sino_full, None
+
+def parse_sino_places(text: str):
+    clean = text.replace(" ", "").strip()
+    pattern = r"^([일이삼사오육칠팔구]?천)?([일이삼사오육칠팔구]?백)?([일이삼사오육칠팔구]?십)?([일이삼사오육칠팔구])?$"
+    m = re.match(pattern, clean)
+    if not m or clean == "":
+        return None
+    return {
+        "천의 자리": m.group(1) or "",
+        "백의 자리": m.group(2) or "",
+        "십의 자리": m.group(3) or "",
+        "일의 자리": m.group(4) or "",
+    }
+
+def parse_native_places(text: str):
+    clean = text.replace(" ", "").strip()
+    tens_pat = "(" + "|".join(NATIVE_TENS[1:]) + ")?"
+    ones_pat = "(" + "|".join(NATIVE_ONES[1:]) + ")?"
+    m = re.match(f"^{tens_pat}{ones_pat}$", clean)
+    if not m or clean == "":
+        return None
+    return {
+        "십의 자리": m.group(1) or "",
+        "일의 자리": m.group(2) or "",
+    }
+
+def diagnose_reading_attempt(num: int, user_text: str, mode_type: str):
+    """
+    mode_type: 'sino' (일, 이, 삼... 읽기) or 'native' (하나, 둘, 셋... 읽기)
+    Returns (is_ok: bool, wrong_places: list[str], html_feedback: str)
+    """
+    clean = user_text.replace(" ", "").strip()
+    sino_target, native_target = format_full_readings(num)
+    target_str = sino_target if mode_type == "sino" else native_target
+
+    if clean == target_str:
+        return True, [], ""
+
+    places = get_place_readings(num)
+    expected_map = {p["label"]: (p["sino"] if mode_type == "sino" else (p["native"] or "")) for p in places}
+
+    parsed = parse_sino_places(clean) if mode_type == "sino" else parse_native_places(clean)
+    relevant_labels = [p["label"] for p in places]
+    if mode_type == "sino":
+        all_labels = ["천의 자리", "백의 자리", "십의 자리", "일의 자리"]
+        # Check any non-zero place in target OR any place the user erroneously added (e.g., reading a 0 place)
+        check_labels = [lbl for lbl in all_labels if expected_map.get(lbl, "") != "" or (parsed and parsed.get(lbl, "") != "")]
+    else:
+        all_labels = ["십의 자리", "일의 자리"]
+        check_labels = [lbl for lbl in all_labels if expected_map.get(lbl, "") != "" or (parsed and parsed.get(lbl, "") != "")]
+
+    if not check_labels:
+        check_labels = relevant_labels
+
+    if parsed is None:
+        # 형식 자체가 맞지 않는 경우 모든 유효 자릿수를 오류로 표시
+        html_parts = []
+        for p in places:
+            exp_val = p["sino"] if mode_type == "sino" else p["native"]
+            html_parts.append(f"<span style='color: #DC2626; font-weight: 800;'>{p['label']}({p['digit']} → {exp_val})</span>")
+        return False, relevant_labels, " + ".join(html_parts)
+
+    wrong_places = []
+    html_parts = []
+    for lbl in check_labels:
+        exp_chunk = expected_map.get(lbl, "")
+        got_chunk = parsed.get(lbl, "")
+        # 해당 자릿수의 원래 숫자 찾기
+        digit_val = next((p["digit"] for p in places if p["label"] == lbl), 0)
+        if exp_chunk == got_chunk:
+            html_parts.append(f"<span style='color: #16A34A; font-weight: 700;'>✔ {lbl}({digit_val} → {exp_chunk})</span>")
+        else:
+            wrong_places.append(lbl)
+            if exp_chunk == "":
+                html_parts.append(f"<span style='color: #DC2626; font-weight: 800;'>✘ {lbl}(0은 읽지 않음)</span>")
+            else:
+                html_parts.append(f"<span style='color: #DC2626; font-weight: 800;'>✘ {lbl}({digit_val} → {exp_chunk})</span>")
+
+    return False, wrong_places, " &nbsp;|&nbsp; ".join(html_parts)
+
 # ==========================================
-# 4. 실제 학습 이력 기록(Logging) 함수 (한국 시간 KST 적용)
+# 5. 실제 학습 이력 기록(Logging) 함수 (한국 시간 KST 적용)
 # ==========================================
 def log_attempt(subject, activity, question, student_answer, is_correct, error_type, hint_used=False, tts_used=False):
-    """학생용 탭에서 실제로 풀이한 결과만 한국 시간(KST)과 함께 저장"""
     s_info = st.session_state.student_info or {"grade": "미입력", "class": "미입력", "number": 0, "name": "미입력"}
     student_label = f"{s_info['grade']} {s_info['class']} {s_info['number']}번 {s_info['name']}"
     
     support_tags = []
     if hint_used:
-        support_tags.append("시각힌트")
+        support_tags.append("의미단위/시각힌트")
     if tts_used:
-        support_tags.append("음성듣기")
+        support_tags.append("음성지원")
     support_str = ", ".join(support_tags) if support_tags else "미사용"
     
     st.session_state.learning_logs.insert(0, {
@@ -750,20 +969,16 @@ if "learning_logs" not in st.session_state:
     st.session_state.learning_logs = []
 
 # [국어 1] 비슷한 글자 찾기 상태
-if "k1_stage" not in st.session_state:
-    st.session_state.k1_stage = 1
 if "k1_streak" not in st.session_state:
     st.session_state.k1_streak = 0
 if "k1_target" not in st.session_state:
-    st.session_state.k1_target = generate_word(1)
+    st.session_state.k1_target = generate_word()
 if "k1_solved" not in st.session_state:
     st.session_state.k1_solved = False
 if "k1_q_count" not in st.session_state:
     st.session_state.k1_q_count = 0
 if "k1_last_spoken" not in st.session_state:
     st.session_state.k1_last_spoken = ""
-if "k1_leveled_up" not in st.session_state:
-    st.session_state.k1_leveled_up = False
 if "k1_tts_used" not in st.session_state:
     st.session_state.k1_tts_used = False
 
@@ -783,7 +998,7 @@ if "show_slash_hint" not in st.session_state:
 if "k2_tts_used" not in st.session_state:
     st.session_state.k2_tts_used = False
 
-# [국어 3] 긴 글(문단) 읽기 상태
+# [국어 3] 긴 글 읽기 연습 상태
 if "k3_stage" not in st.session_state:
     st.session_state.k3_stage = 1
 if "k3_target" not in st.session_state:
@@ -801,19 +1016,23 @@ if "k3_show_guide" not in st.session_state:
 if "k3_tts_used" not in st.session_state:
     st.session_state.k3_tts_used = False
 
-# [수학 1] 크기 비교 상태
-if "m1_stage" not in st.session_state:
-    st.session_state.m1_stage = 1
-if "m1_pair" not in st.session_state:
-    st.session_state.m1_pair = generate_compare_numbers(1)
+# [수학 공통] 선택 학년 상태
+if "math_grade" not in st.session_state:
+    st.session_state.math_grade = "1학년"
+
+# [수학 1] 문장제 수 크기 비교 상태
+if "m1_prob" not in st.session_state:
+    st.session_state.m1_prob = COMPARE_WORD_PROBLEMS_G1[0]
+if "m1_show_hint" not in st.session_state:
+    st.session_state.m1_show_hint = False
 if "m1_solved" not in st.session_state:
     st.session_state.m1_solved = False
 if "m1_q_count" not in st.session_state:
     st.session_state.m1_q_count = 0
 
-# [수학 2] 문장제 상태
+# [수학 2] 차근차근 식 세우기 상태
 if "m2_prob" not in st.session_state:
-    st.session_state.m2_prob = WORD_PROBLEMS[0]
+    st.session_state.m2_prob = WORD_PROBLEMS_G1[0]
 if "m2_show_hint" not in st.session_state:
     st.session_state.m2_show_hint = False
 if "m2_solved" not in st.session_state:
@@ -821,14 +1040,42 @@ if "m2_solved" not in st.session_state:
 if "m2_q_count" not in st.session_state:
     st.session_state.m2_q_count = 0
 
+# [수학 3] 숫자 읽기 상태
+if "m3_num" not in st.session_state:
+    st.session_state.m3_num = 95
+if "m3_show_hint" not in st.session_state:
+    st.session_state.m3_show_hint = False
+if "m3_tts_used" not in st.session_state:
+    st.session_state.m3_tts_used = False
+if "m3_solved" not in st.session_state:
+    st.session_state.m3_solved = False
+if "m3_q_count" not in st.session_state:
+    st.session_state.m3_q_count = 0
+
+def reset_math_for_grade(grade: str):
+    st.session_state.math_grade = grade
+    
+    st.session_state.m1_prob = generate_compare_word_problem(grade)
+    st.session_state.m1_show_hint = False
+    st.session_state.m1_solved = False
+    st.session_state.m1_q_count += 1
+    
+    st.session_state.m2_prob = generate_word_problem(grade)
+    st.session_state.m2_show_hint = False
+    st.session_state.m2_solved = False
+    st.session_state.m2_q_count += 1
+    
+    st.session_state.m3_num = 95 if grade == "1학년" else generate_read_number("2학년")
+    st.session_state.m3_show_hint = False
+    st.session_state.m3_tts_used = False
+    st.session_state.m3_solved = False
+    st.session_state.m3_q_count += 1
+
 def reset_student_progress():
-    """새로운 학생으로 전환할 때 현재 풀이 화면 상태 초기화"""
-    st.session_state.k1_stage = 1
     st.session_state.k1_streak = 0
-    st.session_state.k1_target = generate_word(1)
+    st.session_state.k1_target = generate_word()
     st.session_state.k1_solved = False
     st.session_state.k1_last_spoken = ""
-    st.session_state.k1_leveled_up = False
     st.session_state.k1_tts_used = False
     st.session_state.k1_q_count += 1
     
@@ -849,15 +1096,8 @@ def reset_student_progress():
     st.session_state.k3_tts_used = False
     st.session_state.k3_q_count += 1
     
-    st.session_state.m1_stage = 1
-    st.session_state.m1_pair = generate_compare_numbers(1)
-    st.session_state.m1_solved = False
-    st.session_state.m1_q_count += 1
-    
-    st.session_state.m2_prob = WORD_PROBLEMS[0]
-    st.session_state.m2_show_hint = False
-    st.session_state.m2_solved = False
-    st.session_state.m2_q_count += 1
+    default_g = st.session_state.student_info["grade"] if st.session_state.student_info else "1학년"
+    reset_math_for_grade(default_g)
 
 # --- 왼쪽 사이드바 (메뉴 선택) ---
 st.sidebar.title("메뉴 선택")
@@ -868,7 +1108,7 @@ mode = st.sidebar.radio("어디로 들어갈까요?", ["학생용", "교사용"]
 # ==========================================
 if mode == "학생용":
     # ------------------------------------------
-    # [STEP 0] 학생 정보(학년, 반, 번호, 이름) 미입력 시 입력창 먼저 표시
+    # [STEP 0] 학생 정보(학년, 반, 번호, 이름) 입력창
     # ------------------------------------------
     if st.session_state.student_info is None:
         st.title("🎒 즐거운 배움터 입장하기")
@@ -906,7 +1146,6 @@ if mode == "학생용":
     else:
         s_info = st.session_state.student_info
         
-        # 상단 학생 프로필 및 학생 변경 버튼
         top_col1, top_col2 = st.columns([4, 1.2])
         with top_col1:
             st.title("🎒 즐거운 배움터")
@@ -917,7 +1156,6 @@ if mode == "학생용":
                 st.session_state.student_info = None
                 st.rerun()
         
-        # 국어, 수학 2개의 탭 만들기
         tab_korean, tab_math = st.tabs(["📖 국어", "🧮 수학"])
         
         # ==========================================
@@ -926,81 +1164,65 @@ if mode == "학생용":
         with tab_korean:
             korean_choice = st.radio(
                 "어떤 연습을 할까요?",
-                ["1. 비슷한 글자 찾기", "2. 띄어 읽기 연습", "3. 긴 글(문단) 읽기 연습"],
+                ["1. 비슷한 글자 찾기", "2. 띄어 읽기 연습", "3. 긴 글 읽기 연습"],
                 horizontal=True
             )
             st.divider()
             
             # ------------------------------------------
-            # [국어 1] 비슷한 글자 찾기
+            # [국어 1] 비슷한 글자 찾기 (교과서·실생활 한 글자 낱말 통합 연습)
             # ------------------------------------------
             if korean_choice == "1. 비슷한 글자 찾기":
-                st.subheader("1. 비슷한 글자 찾기 연습")
+                st.subheader("1. 비슷한 글자 찾기")
                 
-                stage_options = ["1단계: 받침 없는 글자", "2단계: 받침 있는 글자"]
-                selected_stage_label = st.radio(
-                    "연습할 글자 종류를 선택하세요:",
-                    stage_options,
-                    index=st.session_state.k1_stage - 1,
-                    horizontal=True
-                )
-                selected_stage = 1 if selected_stage_label == stage_options[0] else 2
-                
-                if selected_stage != st.session_state.k1_stage:
-                    st.session_state.k1_stage = selected_stage
-                    st.session_state.k1_streak = 0
-                    st.session_state.k1_solved = False
-                    st.session_state.k1_last_spoken = ""
-                    st.session_state.k1_leveled_up = False
-                    st.session_state.k1_tts_used = False
-                    st.session_state.k1_target = generate_word(selected_stage)
-                    st.session_state.k1_q_count += 1
-                    st.rerun()
-                
-                col_stat1, col_stat2 = st.columns([2, 1])
+                col_stat1, col_stat2 = st.columns([3, 1])
                 with col_stat1:
-                    if st.session_state.k1_stage == 1:
-                        st.markdown("🌱 **현재 단계: 받침 없는 글자** — *3개 연속 맞히면 받침 있는 글자로 넘어가요!*")
-                        st.progress(min(st.session_state.k1_streak / 3, 1.0))
-                    else:
-                        st.markdown("🌳 **현재 단계: 받침 있는 글자** — *받침 소리까지 정확히 읽어보자!*")
-                        st.progress(1.0)
+                    st.write("교과서와 일상생활에서 자주 쓰는 한 글자 낱말을 소리를 듣고 비슷하게 들리는 글자와 구별해 또박또박 발음해 보자!")
                 with col_stat2:
                     st.metric(label="연속 정답 기록", value=f"{st.session_state.k1_streak}개 연속")
                 
-                st.write("화면의 글자를 보고 또박또박 읽어보자!")
-                
                 target_word = st.session_state.k1_target
-                st.markdown(f"<h1 style='text-align: center; font-size: 110px; margin: 10px 0;'>{target_word}</h1>", unsafe_allow_html=True)
+                t_cho, t_jung, t_jong = decompose_syllable(target_word)
                 
-                # 음성 자료 지원 버튼
-                tts_col1, tts_col2, tts_col3 = st.columns([1.5, 2, 1.5])
-                with tts_col2:
+                st.markdown(
+                    f"<div style='background-color: #F8FAFC; border: 2px solid #CBD5E1; border-radius: 16px; padding: 14px; margin: 10px 0;'>"
+                    f"<h1 style='text-align: center; font-size: 110px; margin: 0; color: #0F172A;'>{target_word}</h1>"
+                    f"</div>",
+                    unsafe_allow_html=True
+                )
+                
+                tts_c1, tts_c2 = st.columns(2)
+                with tts_c1:
                     if st.button("🔊 글자 소리 들어보기", key=f"k1_tts_btn_{st.session_state.k1_q_count}", use_container_width=True):
                         st.session_state.k1_tts_used = True
-                        play_tts_audio(target_word)
+                        play_tts_audio(target_word, speed=0.8)
+                with tts_c2:
+                    if st.button("🧩 글자 짜임별 소리 듣기 (초·중·종성)", key=f"k1_parts_btn_{st.session_state.k1_q_count}", use_container_width=True):
+                        st.session_state.k1_tts_used = True
+                        if t_jong:
+                            parts_desc = f"첫소리 {t_cho}, 가운뎃소리 {t_jung}, 받침 {t_jong}. 합치면, {target_word}"
+                        else:
+                            parts_desc = f"첫소리 {t_cho}, 가운뎃소리 {t_jung}. 합치면, {target_word}"
+                        play_tts_audio(parts_desc, speed=0.82)
+                
+                st.write("")
                 
                 if st.session_state.k1_solved:
                     if st.session_state.k1_last_spoken:
                         st.info(f"🎤 학생이 낸 소리: **{st.session_state.k1_last_spoken}**")
                     
-                    if st.session_state.k1_leveled_up:
-                        st.balloons()
-                        st.success("🎊 대단해요! 3개 연속 정답을 달성해서 이제 **받침이 있는 글자**로 올라갑니다!")
-                    else:
-                        st.success("🎉 참 잘했어요! 정확하게 읽었네요!")
+                    st.success("🎉 참 잘했어요! 한 글자 낱말을 정확하게 발음했네요!")
                     
                     if st.button("➡️ 다음 글자 연습하기", type="primary", use_container_width=True):
-                        st.session_state.k1_target = generate_word(st.session_state.k1_stage, exclude_word=target_word)
+                        st.session_state.k1_target = generate_word(exclude_word=target_word)
                         st.session_state.k1_solved = False
                         st.session_state.k1_last_spoken = ""
-                        st.session_state.k1_leveled_up = False
                         st.session_state.k1_tts_used = False
                         st.session_state.k1_q_count += 1
                         st.rerun()
                 
                 else:
-                    st.info("👇 아래 녹음 버튼을 누른 뒤 **1초 후 빨간 불이 켜지면** 글자를 읽고, 다 읽으면 끝내기 버튼을 눌러주세요!")
+                    st.info("👇 소리를 먼저 들어본 뒤, 녹음 버튼을 누르고 **1초 후 빨간 불이 켜지면** 또박또박 읽어보세요!")
                     
                     audio_bytes = render_waveform_mic(key=f"k_mic_1_{st.session_state.k1_q_count}")
                     
@@ -1012,10 +1234,7 @@ if mode == "학생용":
                             audio_file.name = "record.wav"
                             
                             try:
-                                if st.session_state.k1_stage == 1:
-                                    stt_prompt = f"{target_word}. {target_word}, {target_word}, {target_word}. 가, 나, 다, 라, 마, 바, 보, 사, 아, 자. 받침 없는 한 글자 발음입니다."
-                                else:
-                                    stt_prompt = f"{target_word}. {target_word}, {target_word}, {target_word}. 강, 공, 달, 물, 별, 봄, 산, 손, 집, 책. 받침 있는 한 글자 발음입니다."
+                                stt_prompt = "초등학교 1, 2학년 국어 낱말 발음 연습입니다. 교과서와 일상생활에 나오는 한 글자 낱말을 또박또박 읽은 소리입니다."
                                 
                                 transcript = client.audio.transcriptions.create(
                                     model="whisper-1", 
@@ -1038,31 +1257,15 @@ if mode == "학생용":
                                         st.session_state.k1_solved = True
                                         st.session_state.k1_last_spoken = spoken_text
                                         st.session_state.k1_streak += 1
-                                        
-                                        if st.session_state.k1_stage == 1 and st.session_state.k1_streak >= 3:
-                                            st.session_state.k1_stage = 2
-                                            st.session_state.k1_leveled_up = True
-                                        
                                         st.rerun()
                                     else:
-                                        if st.session_state.k1_stage == 1:
-                                            st.session_state.k1_streak = 0
-                                        
+                                        st.session_state.k1_streak = 0
                                         spoken_char = counts.most_common(1)[0][0]
+                                        spoken_cho, spoken_jung, spoken_jong = decompose_syllable(spoken_char)
                                         
-                                        target_code = ord(target_word) - 0xAC00
-                                        target_cho = CHOSUNG[target_code // 588]
-                                        target_jung = JUNGSUNG[(target_code % 588) // 28]
-                                        target_jong = JONGSUNG[target_code % 28]
-                                        
-                                        spoken_code = ord(spoken_char) - 0xAC00
-                                        spoken_cho = CHOSUNG[spoken_code // 588]
-                                        spoken_jung = JUNGSUNG[(spoken_code % 588) // 28]
-                                        spoken_jong = JONGSUNG[spoken_code % 28]
-                                        
-                                        cho_ok = (spoken_cho == target_cho)
-                                        jung_ok = (spoken_jung == target_jung)
-                                        jong_ok = (spoken_jong == target_jong)
+                                        cho_ok = (spoken_cho == t_cho)
+                                        jung_ok = (spoken_jung == t_jung)
+                                        jong_ok = (spoken_jong == t_jong)
                                         
                                         wrong_parts = []
                                         if not cho_ok:
@@ -1074,19 +1277,16 @@ if mode == "학생용":
                                         
                                         wrong_desc = ", ".join(wrong_parts)
                                         log_attempt("국어", "비슷한 글자 찾기", target_word, spoken_char, False, f"{wrong_desc} 오류", tts_used=st.session_state.k1_tts_used)
-                                        st.error(f"💡 주로 '{spoken_char}'(으)로 읽었네요. 아쉽지만 **{wrong_desc}** 부분을 잘못 읽었어요.")
+                                        st.error(f"💡 '{spoken_char}'(으)로 들렸어요! **{wrong_desc}** 부분을 구별해서 다시 읽어볼까요?")
                                         
-                                        cho_html = f"<span style='color: red;'>{target_cho}</span>" if not cho_ok else target_cho
-                                        jung_html = f"<span style='color: blue;'>{target_jung}</span>" if not jung_ok else target_jung
+                                        cho_html = f"<span style='color: red;'>{t_cho}</span>" if not cho_ok else t_cho
+                                        jung_html = f"<span style='color: blue;'>{t_jung}</span>" if not jung_ok else t_jung
                                         
-                                        if target_jong != "":
-                                            jong_html = f"<span style='color: #2E8B57;'>{target_jong}</span>" if not jong_ok else target_jong
-                                            st.markdown(f"<h3 style='text-align: center;'>정답은 {cho_html} + {jung_html} + {jong_html} 예요. 다시 읽어볼까요?</h3>", unsafe_allow_html=True)
+                                        if t_jong != "":
+                                            jong_html = f"<span style='color: #2E8B57;'>{t_jong}</span>" if not jong_ok else t_jong
+                                            st.markdown(f"<h3 style='text-align: center;'>정답은 {cho_html} + {jung_html} + {jong_html} 예요. 위 소리 듣기 버튼을 눌러 비교해 보세요!</h3>", unsafe_allow_html=True)
                                         else:
-                                            if not jong_ok:
-                                                st.markdown(f"<h3 style='text-align: center;'>정답은 받침이 없는 {cho_html} + {jung_html} 예요. 다시 읽어볼까요?</h3>", unsafe_allow_html=True)
-                                            else:
-                                                st.markdown(f"<h3 style='text-align: center;'>정답은 {cho_html} + {jung_html} 예요. 다시 읽어볼까요?</h3>", unsafe_allow_html=True)
+                                            st.markdown(f"<h3 style='text-align: center;'>정답은 받침 없는 {cho_html} + {jung_html} 예요. 위 소리 듣기 버튼을 눌러 비교해 보세요!</h3>", unsafe_allow_html=True)
                                 else:
                                     st.error("💡 무슨 말인지 잘 못 들었어요. 빨간 불이 켜진 뒤 다시 크고 또박또박 말해볼까요?")
                                     
@@ -1098,7 +1298,7 @@ if mode == "학생용":
                     
                     st.write("")
                     if st.button("🔄 다른 글자로 바꾸기", key="skip_word_btn"):
-                        st.session_state.k1_target = generate_word(st.session_state.k1_stage, exclude_word=target_word)
+                        st.session_state.k1_target = generate_word(exclude_word=target_word)
                         st.session_state.k1_tts_used = False
                         st.session_state.k1_q_count += 1
                         st.rerun()
@@ -1107,7 +1307,7 @@ if mode == "학생용":
             # [국어 2] 띄어 읽기 연습
             # ------------------------------------------
             elif korean_choice == "2. 띄어 읽기 연습":
-                st.subheader("2. 알맞게 띄어 읽기 연습")
+                st.subheader("2. 띄어 읽기 연습")
                 
                 eojeol_options = ["1단계: 2어절 문장 (예: 나비가 날아간다)", "2단계: 3어절 문장 (예: 아버지가 방에 들어가신다)"]
                 selected_eojeol_label = st.radio(
@@ -1128,17 +1328,45 @@ if mode == "학생용":
                     st.session_state.k2_q_count += 1
                     st.rerun()
                 
-                st.write("문장의 뜻이 잘 통하게 의미 단위로 띄어 읽어보자!")
+                st.write("의미단위(`/`)가 표시된 곳에서 숨을 살짝 고르며 뜻이 잘 통하게 읽어보자!")
                 
                 target_sentence = st.session_state.k2_target
-                text_placeholder = st.empty()
-                hint_placeholder = st.empty()
+                slashed_sentence = format_slash_hint(target_sentence)
+                
+                if st.session_state.show_slash_hint:
+                    st.markdown(
+                        f"<div style='background-color: #FFF9EB; border: 2px solid #F59E0B; border-radius: 16px; padding: 24px; margin: 12px 0; text-align: center;'>"
+                        f"<div style='font-size: 14px; font-weight: 700; color: #B45309; margin-bottom: 6px;'>✂️ 의미단위(/) 끊어 읽기 표시</div>"
+                        f"<h2 style='margin: 0; font-size: 36px; color: #D97706;'>{slashed_sentence}</h2>"
+                        f"</div>",
+                        unsafe_allow_html=True
+                    )
+                else:
+                    st.markdown(
+                        f"<div style='background-color: #F8FAFC; border: 2px solid #CBD5E1; border-radius: 16px; padding: 24px; margin: 12px 0; text-align: center;'>"
+                        f"<h2 style='margin: 0; font-size: 36px; color: #0F172A;'>{target_sentence}</h2>"
+                        f"</div>",
+                        unsafe_allow_html=True
+                    )
+                
+                sup_c1, sup_c2 = st.columns(2)
+                with sup_c1:
+                    if st.button("🔊 의미단위로 끊어 소리 듣기", key=f"k2_tts_btn_{st.session_state.k2_q_count}", use_container_width=True):
+                        st.session_state.k2_tts_used = True
+                        phrased_text = format_phrased_tts_text(target_sentence)
+                        play_tts_audio(phrased_text, speed=0.8)
+                with sup_c2:
+                    slash_btn_label = "📖 의미단위(/) 표시 숨기기" if st.session_state.show_slash_hint else "✂️ 의미단위(/) 끊어 읽기 표시 보기"
+                    if st.button(slash_btn_label, key=f"k2_slash_toggle_{st.session_state.k2_q_count}", use_container_width=True):
+                        st.session_state.show_slash_hint = not st.session_state.show_slash_hint
+                        st.rerun()
+                
+                st.write("")
                 
                 if st.session_state.k2_solved:
-                    text_placeholder.markdown(f"<h2 style='text-align: center; margin: 20px 0;'>{target_sentence}</h2>", unsafe_allow_html=True)
                     if st.session_state.k2_last_spoken:
                         st.info(f"🎤 학생이 낸 소리: **{st.session_state.k2_last_spoken}**")
-                    st.success("🎉 참 잘했어요! 알맞게 띄어 읽어서 뜻이 잘 통하네요!")
+                    st.success("🎉 참 잘했어요! 의미단위에 맞게 띄어 읽어서 문장 뜻이 정확하게 전달되네요!")
                     
                     if st.button("➡️ 다음 문장 연습하기", type="primary", use_container_width=True):
                         st.session_state.k2_target = generate_sentence(st.session_state.k2_stage, exclude_sentence=target_sentence)
@@ -1150,71 +1378,55 @@ if mode == "학생용":
                         st.rerun()
                 
                 else:
-                    if st.session_state.show_slash_hint:
-                        slashed_sentence = format_slash_hint(target_sentence)
-                        text_placeholder.markdown(f"<h2 style='text-align: center; color: #FF4B4B; margin: 20px 0;'>{slashed_sentence}</h2>", unsafe_allow_html=True)
-                        hint_placeholder.info("💡 선생님 힌트: 빗금(/)이 있는 곳에서 숨을 살짝 고르고 다시 읽어볼까요?")
-                    else:
-                        text_placeholder.markdown(f"<h2 style='text-align: center; margin: 20px 0;'>{target_sentence}</h2>", unsafe_allow_html=True)
-                    
-                    # 음성 자료 지원 버튼
-                    tts_col1, tts_col2, tts_col3 = st.columns([1.5, 2, 1.5])
-                    with tts_col2:
-                        if st.button("🔊 문장 소리 들어보기", key=f"k2_tts_btn_{st.session_state.k2_q_count}", use_container_width=True):
-                            st.session_state.k2_tts_used = True
-                            play_tts_audio(target_sentence)
-                    
-                    st.info("👇 아래 녹음 버튼을 누른 뒤 **1초 후 빨간 불이 켜지면** 읽고, 다 읽으면 끝내기 버튼을 눌러주세요!")
+                    st.info("👇 **의미단위(/) 표시**나 **끊어 소리 듣기**를 먼저 활용해 본 뒤, 녹음 버튼을 누르고 읽어보세요!")
                     
                     audio_bytes_2 = render_waveform_mic(key=f"k_mic_2_{st.session_state.k2_q_count}")
                     
                     if audio_bytes_2:
                         st.audio(audio_bytes_2, format="audio/wav")
                         
-                        with st.spinner("AI 선생님이 목소리를 듣고 있어요... 🤖"):
+                        with st.spinner("AI 선생님이 띄어 읽기를 분석하고 있어요... 🤖"):
                             audio_file_2 = io.BytesIO(audio_bytes_2)
                             audio_file_2.name = "record_2.wav"
                             
                             try:
-                                stt_prompt_2 = "초등학교 1, 2학년 국어 문장 읽기 연습입니다. 띄어 읽기에 주의하며 또박또박 읽은 소리입니다."
-                                
                                 transcript_2 = client.audio.transcriptions.create(
                                     model="whisper-1", 
                                     file=audio_file_2,
                                     language="ko",
-                                    prompt=stt_prompt_2
+                                    prompt="어린이가 끊어 읽는 곳에 따라 띄어쓰기를 구분하여 받아씁니다."
                                 )
                                 
                                 spoken_text_2 = transcript_2.text.strip()
-                                clean_spoken_2 = spoken_text_2.replace(".", "").replace(",", "").replace("!", "").replace("?", "").strip()
-                                clean_target_2 = target_sentence.replace(".", "").replace(",", "").replace("!", "").replace("?", "").strip()
+                                clean_spoken_2 = re.sub(r"[.,!?]", "", spoken_text_2).strip()
+                                clean_target_2 = re.sub(r"[.,!?]", "", target_sentence).strip()
                                 
                                 st.info(f"🎤 학생이 낸 소리: **{clean_spoken_2}**")
                                 
                                 spoken_words = clean_spoken_2.split()
                                 target_words = clean_target_2.split()
                                 
-                                if spoken_words == target_words:
+                                speech_bursts = count_speech_bursts(audio_bytes_2, silence_sec_threshold=0.55)
+                                unnatural_mid_pause = (speech_bursts > len(target_words))
+                                
+                                if spoken_words == target_words and not unnatural_mid_pause:
                                     log_attempt("국어", "띄어 읽기 연습", target_sentence, clean_spoken_2, True, "없음", hint_used=st.session_state.show_slash_hint, tts_used=st.session_state.k2_tts_used)
                                     st.session_state.k2_solved = True
                                     st.session_state.k2_last_spoken = clean_spoken_2
-                                    st.session_state.show_slash_hint = False
                                     st.rerun()
                                 else:
-                                    err_type = "띄어 읽기 오류" if "".join(spoken_words) == "".join(target_words) else "어절·띄어 읽기 오류"
+                                    err_type = "띄어 읽기 오류"
                                     log_attempt("국어", "띄어 읽기 연습", target_sentence, clean_spoken_2, False, err_type, hint_used=st.session_state.show_slash_hint, tts_used=st.session_state.k2_tts_used)
                                     
                                     st.session_state.show_slash_hint = True
-                                    slashed_sentence = format_slash_hint(target_sentence)
-                                    text_placeholder.markdown(f"<h2 style='text-align: center; color: #FF4B4B; margin: 20px 0;'>{slashed_sentence}</h2>", unsafe_allow_html=True)
-                                    hint_placeholder.info("💡 선생님 힌트: 빗금(/)이 있는 곳에서 숨을 살짝 고르고 다시 읽어볼까요?")
-                                    
                                     if "아버지가" in clean_target_2 and "가방에" in clean_spoken_2:
-                                        st.error("💡 아뿔싸! 아버지가 '가방'에 들어가셨네요. 띄어 읽기가 잘못되어 뜻이 달라졌어요.")
+                                        st.error("💡 아뿔싸! 아버지가 '가방'에 들어가셨네요. 의미단위(`/`) 표시가 있는 곳에서 끊어 다시 읽어볼까요?")
+                                    elif unnatural_mid_pause:
+                                        st.warning(f"💡 낱말 중간에 멈춤이 길어서 의미단위가 끊어졌어요! **{slashed_sentence}** 처럼 빗금(`/`) 표시된 곳에서만 쉬며 다시 읽어볼까요?")
                                     elif "".join(spoken_words) == "".join(target_words):
-                                        st.warning("💡 글자는 정확히 읽었지만 띄어 읽기가 어색해요. 빗금(/) 표시가 있는 곳에서 잠깐 멈추어 다시 읽어볼까요?")
+                                        st.warning(f"💡 띄어 읽는 위치가 달라졌어요! **{slashed_sentence}** 처럼 빗금(`/`)이 있는 곳에서 숨을 고르며 다시 읽어볼까요?")
                                     else:
-                                        st.warning("💡 음, 글자가 빠졌거나 띄어 읽기가 붙어서 다른 말처럼 들렸어요. 빗금(/) 표시를 보며 의미 단위로 끊어서 다시 읽어볼까요?")
+                                        st.warning(f"💡 글자가 빠졌거나 이어져서 다른 말처럼 들렸어요. **{slashed_sentence}** 표시를 보며 다시 읽어볼까요?")
                                     
                             except Exception as e:
                                 if "audio_too_short" in str(e):
@@ -1231,14 +1443,14 @@ if mode == "학생용":
                         st.rerun()
 
             # ------------------------------------------
-            # [국어 3] 긴 글(문단) 읽기 연습 (1학년 3문장 / 2학년 4문장)
+            # [국어 3] 긴 글 읽기 연습 (1단계: 짧은 문단 / 2단계: 긴 문단)
             # ------------------------------------------
-            elif korean_choice == "3. 긴 글(문단) 읽기 연습":
-                st.subheader("3. 교과서 긴 글(문단) 읽기 연습")
+            elif korean_choice == "3. 긴 글 읽기 연습":
+                st.subheader("3. 긴 글 읽기 연습")
                 
                 para_options = [
-                    "1단계: 1학년 수준 짧은 문단 (3문장)",
-                    "2단계: 2학년 수준 긴 문단 (4문장)"
+                    "1단계: 짧은 문단",
+                    "2단계: 긴 문단"
                 ]
                 selected_para_label = st.radio(
                     "연습할 글의 길이를 선택하세요:",
@@ -1264,30 +1476,29 @@ if mode == "학생용":
                 full_paragraph = " ".join(sentences)
                 
                 st.caption(f"📚 관련 단원: **{para_item['unit']}** ({len(sentences)}문장)")
-                st.write("마침표(`.`)와 느낌표(`!`)에서 잠깐 숨을 고르며 글의 뜻을 생각하면서 끝까지 읽어보자!")
+                st.write("의미단위(`/`)와 문장 끝(`.`, `!`)에서 숨을 고르며 글의 내용을 생각하면서 읽어보자!")
                 
-                # 지문 카드 표시 (가이드 켜짐 여부에 따라 문단형 / 문장별 끊어읽기형 전환)
                 if st.session_state.k3_show_guide:
                     guided_lines = "<br>".join([f"<b>{idx+1}.</b> {format_slash_hint(s)}" for idx, s in enumerate(sentences)])
                     st.markdown(
-                        f"<div style='background-color: #FFF9EB; border: 2px solid #F59E0B; border-radius: 16px; padding: 24px; font-size: 24px; line-height: 1.85; color: #1E293B; margin: 12px 0;'>{guided_lines}</div>",
+                        f"<div style='background-color: #FFF9EB; border: 2px solid #F59E0B; border-radius: 16px; padding: 24px; font-size: 24px; line-height: 1.9; color: #1E293B; margin: 12px 0;'>"
+                        f"<div style='font-size: 14px; font-weight: 700; color: #B45309; margin-bottom: 8px;'>✂️ 문장별 의미단위(/) 끊어 읽기 표시</div>"
+                        f"{guided_lines}</div>",
                         unsafe_allow_html=True
                     )
-                    st.info("💡 문장 번호와 빗금(`/`) 표시를 따라 한 문장씩 차근차근 읽어보세요!")
                 else:
                     st.markdown(
-                        f"<div style='background-color: #F8FAFC; border: 2px solid #CBD5E1; border-radius: 16px; padding: 24px; font-size: 25px; line-height: 1.85; color: #0F172A; margin: 12px 0;'>&nbsp;&nbsp;{full_paragraph}</div>",
+                        f"<div style='background-color: #F8FAFC; border: 2px solid #CBD5E1; border-radius: 16px; padding: 24px; font-size: 25px; line-height: 1.9; color: #0F172A; margin: 12px 0;'>&nbsp;&nbsp;{full_paragraph}</div>",
                         unsafe_allow_html=True
                     )
                 
-                # 음성 자료 지원 + 끊어 읽기 도움선 버튼
                 btn_c1, btn_c2 = st.columns(2)
                 with btn_c1:
                     if st.button("🔊 문단 전체 소리 들어보기", key=f"k3_tts_btn_{st.session_state.k3_q_count}", use_container_width=True):
                         st.session_state.k3_tts_used = True
-                        play_tts_audio(full_paragraph)
+                        play_tts_audio(full_paragraph, speed=0.82)
                 with btn_c2:
-                    guide_label = "📖 원래 문단 모양으로 보기" if st.session_state.k3_show_guide else "✂️ 문장별 끊어 읽기 도움선 보기"
+                    guide_label = "📖 원래 문단 모양으로 보기" if st.session_state.k3_show_guide else "✂️ 의미단위(/) 끊어 읽기 표시 보기"
                     if st.button(guide_label, key=f"k3_guide_btn_{st.session_state.k3_q_count}", use_container_width=True):
                         st.session_state.k3_show_guide = not st.session_state.k3_show_guide
                         st.rerun()
@@ -1298,9 +1509,9 @@ if mode == "학생용":
                     if st.session_state.k3_last_spoken:
                         st.info(f"🎤 학생이 읽은 내용: **{st.session_state.k3_last_spoken}**")
                     st.balloons()
-                    st.success(f"🎉 와, 긴 문단을 끝까지 멋지게 읽었어요! (읽기 정확도: **{st.session_state.k3_last_acc}%**)")
+                    st.success(f"🎉 와, 긴 글을 끝까지 멋지게 읽었어요! (읽기 정확도: **{st.session_state.k3_last_acc}%**)")
                     
-                    if st.button("➡️ 다음 문단 읽기 연습하기", type="primary", use_container_width=True):
+                    if st.button("➡️ 다음 글 읽기 연습하기", type="primary", use_container_width=True):
                         st.session_state.k3_target = generate_paragraph(st.session_state.k3_stage, exclude_text=full_paragraph)
                         st.session_state.k3_solved = False
                         st.session_state.k3_last_spoken = ""
@@ -1311,14 +1522,14 @@ if mode == "학생용":
                         st.rerun()
                 
                 else:
-                    st.info("👇 아래 녹음 버튼을 누른 뒤 **1초 후 빨간 불이 켜지면** 문단 전체를 천천히 읽고, 다 읽으면 끝내기 버튼을 눌러주세요!")
+                    st.info("👇 **문단 전체 소리 들어보기**와 **의미단위(/) 끊어 읽기 표시**를 활용하며 천천히 끝까지 읽어보세요!")
                     
                     audio_bytes_3 = render_waveform_mic(key=f"k_mic_3_{st.session_state.k3_q_count}")
                     
                     if audio_bytes_3:
                         st.audio(audio_bytes_3, format="audio/wav")
                         
-                        with st.spinner("AI 선생님이 문단 읽기를 듣고 분석하고 있어요... 🤖"):
+                        with st.spinner("AI 선생님이 긴 글 읽기를 듣고 분석하고 있어요... 🤖"):
                             audio_file_3 = io.BytesIO(audio_bytes_3)
                             audio_file_3.name = "record_3.wav"
                             
@@ -1327,7 +1538,7 @@ if mode == "학생용":
                                     model="whisper-1",
                                     file=audio_file_3,
                                     language="ko",
-                                    prompt=f"초등학교 1, 2학년 국어 교과서 문단 읽기 연습입니다. {full_paragraph}"
+                                    prompt="초등학교 1, 2학년 어린이가 짧은 이야기를 소리 내어 읽는 음성입니다."
                                 )
                                 
                                 spoken_text_3 = transcript_3.text.strip()
@@ -1338,7 +1549,7 @@ if mode == "학생용":
                                 
                                 if acc >= 85.0:
                                     log_attempt(
-                                        "국어", "긴 글(문단) 읽기", summary_q,
+                                        "국어", "긴 글 읽기 연습", summary_q,
                                         f"정확도 {acc}% ({spoken_text_3[:35]}...)", True, "없음",
                                         hint_used=st.session_state.k3_show_guide, tts_used=st.session_state.k3_tts_used
                                     )
@@ -1347,18 +1558,18 @@ if mode == "학생용":
                                     st.session_state.k3_last_acc = acc
                                     st.rerun()
                                 else:
-                                    err_label = "문단 읽기 유창성·정확도 오류"
+                                    err_label = "긴 글 읽기 유창성·정확도 오류"
                                     log_attempt(
-                                        "국어", "긴 글(문단) 읽기", summary_q,
+                                        "국어", "긴 글 읽기 연습", summary_q,
                                         f"정확도 {acc}% ({spoken_text_3[:35]}...)", False, err_label,
                                         hint_used=st.session_state.k3_show_guide, tts_used=st.session_state.k3_tts_used
                                     )
                                     st.session_state.k3_show_guide = True
                                     if missed_words:
                                         sample_missed = ", ".join([f"**'{w}'**" for w in missed_words[:4]])
-                                        st.warning(f"💡 읽기 정확도가 **{acc}%**예요. {sample_missed} 부분을 빠뜨리거나 다르게 읽었어요. 위의 **문장별 끊어 읽기 도움선**을 보며 다시 도전해 볼까요?")
+                                        st.warning(f"💡 읽기 정확도가 **{acc}%**예요. {sample_missed} 부분을 빠뜨리거나 다르게 읽었어요. 위의 **의미단위(/) 끊어 읽기 표시**를 보며 다시 도전해 볼까요?")
                                     else:
-                                        st.warning(f"💡 읽기 정확도가 **{acc}%**예요. 위의 **문장별 끊어 읽기 도움선**을 보며 한 문장씩 또박또박 다시 읽어볼까요?")
+                                        st.warning(f"💡 읽기 정확도가 **{acc}%**예요. 위의 **의미단위(/) 끊어 읽기 표시**를 보며 한 문장씩 또박또박 다시 읽어볼까요?")
                                         
                             except Exception as e:
                                 if "audio_too_short" in str(e):
@@ -1367,7 +1578,7 @@ if mode == "학생용":
                                     st.error(f"❌ 시스템 오류가 발생했습니다: {e}")
                                     
                     st.write("")
-                    if st.button("🔄 다른 문단으로 바꾸기", key="skip_para_btn"):
+                    if st.button("🔄 다른 글로 바꾸기", key="skip_para_btn"):
                         st.session_state.k3_target = generate_paragraph(st.session_state.k3_stage, exclude_text=full_paragraph)
                         st.session_state.k3_show_guide = False
                         st.session_state.k3_tts_used = False
@@ -1378,104 +1589,119 @@ if mode == "학생용":
         # --- 수학 학습 탭 ---
         # ==========================================
         with tab_math:
-            math_choice = st.radio("어떤 연습을 할까요?", ["1. 알맞은 말과 기호 찾기", "2. 차근차근 식 세우기"], horizontal=True)
+            # ------------------------------------------
+            # 학년 선택 바 (1학년 / 2학년 교육과정 맞춤형 문제 출제)
+            # ------------------------------------------
+            g_col1, g_col2 = st.columns([1.6, 2.4])
+            with g_col1:
+                selected_math_grade = st.radio(
+                    "📚 학습할 학년을 선택하세요:",
+                    ["1학년", "2학년"],
+                    index=0 if st.session_state.math_grade == "1학년" else 1,
+                    horizontal=True
+                )
+            with g_col2:
+                if selected_math_grade == "1학년":
+                    st.caption("📖 **1학년 수학 교육과정**: 9·50·100까지의 수 크기 비교, 덧셈과 뺄셈, 두 자릿수 이하 숫자 읽기")
+                else:
+                    st.caption("📖 **2학년 수학 교육과정**: 세 자리·네 자리 수 크기 비교, **곱셈구구(2~9단)**·덧셈과 뺄셈, 네 자리 수까지 숫자 읽기")
+            
+            if selected_math_grade != st.session_state.math_grade:
+                reset_math_for_grade(selected_math_grade)
+                st.rerun()
+            
+            math_choice = st.radio(
+                "어떤 연습을 할까요?",
+                ["1. 알맞은 말과 기호 찾기", "2. 차근차근 식 세우기", "3. 숫자 읽기"],
+                horizontal=True
+            )
             st.divider()
             
             # ------------------------------------------
-            # [수학 1] 알맞은 말과 기호 찾기 (크기 비교)
+            # [수학 1] 알맞은 말과 기호 찾기 (문장제 기반 수 크기 비교)
             # ------------------------------------------
             if math_choice == "1. 알맞은 말과 기호 찾기":
                 st.subheader("1. 알맞은 말과 기호 찾기")
                 
-                m1_options = [
-                    "1단계: 한 자릿수끼리 비교",
-                    "2단계: 한 자릿수와 두 자릿수 비교",
-                    "3단계: 두 자릿수끼리 비교"
-                ]
-                selected_m1_label = st.radio(
-                    "연습할 수의 크기를 선택하세요:",
-                    m1_options,
-                    index=st.session_state.m1_stage - 1,
-                    horizontal=True
-                )
-                selected_m1_stage = m1_options.index(selected_m1_label) + 1
+                m1_prob = st.session_state.m1_prob
+                m1_idx = st.session_state.m1_q_count
                 
-                if selected_m1_stage != st.session_state.m1_stage:
-                    st.session_state.m1_stage = selected_m1_stage
-                    st.session_state.m1_pair = generate_compare_numbers(selected_m1_stage)
-                    st.session_state.m1_solved = False
-                    st.session_state.m1_q_count += 1
-                    st.rerun()
+                st.caption(f"📚 관련 단원: **{m1_prob['unit']}**")
+                st.info(f"📖 **문제:** {m1_prob['text']}")
+                st.write("문장에 나오는 두 수를 빈칸에 적고, 알맞은 크기 비교 기호(`>`, `<`, `=`)를 골라 식으로 나타내 보자!")
                 
-                st.write("두 숫자의 크기를 비교해 알맞은 말과 기호를 골라보자!")
+                c_n1, c_op, c_n2 = st.columns([2, 1.5, 2])
+                with c_n1:
+                    m1_in1 = st.text_input("첫 번째 숫자", placeholder="숫자 입력", key=f"m1_n1_{m1_idx}")
+                with c_op:
+                    m1_op = st.selectbox("크기 비교 기호", ["선택", ">", "<", "="], key=f"m1_op_{m1_idx}")
+                with c_n2:
+                    m1_in2 = st.text_input("두 번째 숫자", placeholder="숫자 입력", key=f"m1_n2_{m1_idx}")
                 
-                num_left, num_right = st.session_state.m1_pair
-                if num_left > num_right:
-                    correct_choice = "크다 (>)"
-                elif num_left < num_right:
-                    correct_choice = "작다 (<)"
+                if not st.session_state.m1_show_hint:
+                    if st.button("💡 힌트 보기 (자릿수 비교 방법)", key=f"m1_hint_btn_{m1_idx}"):
+                        st.session_state.m1_show_hint = True
+                        st.rerun()
                 else:
-                    correct_choice = "같다 (=)"
+                    st.warning(f"💡 **비교 힌트:** {get_place_compare_hint(m1_prob['n1'], m1_prob['n2'])}")
                 
-                col_a, col_b, col_c = st.columns([1, 2, 1])
-                with col_a:
-                    st.markdown(f"<h1 style='text-align: center; font-size: 70px;'>{num_left}</h1>", unsafe_allow_html=True)
-                with col_b:
-                    user_answer = st.selectbox(
-                        f"왼쪽 수({num_left})는 오른쪽 수({num_right})보다...",
-                        ["선택하세요", "크다 (>)", "작다 (<)", "같다 (=)"],
-                        key=f"m1_select_{st.session_state.m1_q_count}"
-                    )
-                with col_c:
-                    st.markdown(f"<h1 style='text-align: center; font-size: 70px;'>{num_right}</h1>", unsafe_allow_html=True)
+                st.write("")
                 
                 if st.session_state.m1_solved:
-                    st.success(f"🎉 정답이에요! **{num_left}**은(는) **{num_right}**보다 **{correct_choice}**가 맞습니다!")
-                    if st.button("➡️ 다음 숫자 비교하기", type="primary", use_container_width=True):
-                        st.session_state.m1_pair = generate_compare_numbers(st.session_state.m1_stage, exclude_pair=(num_left, num_right))
+                    n1, n2 = m1_prob["n1"], m1_prob["n2"]
+                    std_op = ">" if n1 > n2 else ("<" if n1 < n2 else "=")
+                    st.success(f"🎉 정답이에요! 문장을 식으로 바르게 나타내어 **{n1} {std_op} {n2}**로 정확히 비교했네요!")
+                    if st.button("➡️ 다음 문제 풀기", type="primary", use_container_width=True, key="next_m1_btn"):
+                        st.session_state.m1_prob = generate_compare_word_problem(selected_math_grade, exclude_text=m1_prob["text"])
+                        st.session_state.m1_show_hint = False
                         st.session_state.m1_solved = False
                         st.session_state.m1_q_count += 1
                         st.rerun()
                 else:
                     if st.button("정답 확인하기", key="math_btn_1", type="primary"):
-                        if user_answer == "선택하세요":
-                            st.warning("알맞은 말과 기호를 먼저 선택해 줘.")
-                        elif user_answer == correct_choice:
-                            log_attempt("수학", "수 크기 비교", f"{num_left} ○ {num_right}", user_answer, True, "없음")
-                            st.session_state.m1_solved = True
-                            st.rerun()
+                        s1 = m1_in1.strip()
+                        s2 = m1_in2.strip()
+                        if s1 == "" or s2 == "" or m1_op == "선택":
+                            st.warning("첫 번째 숫자, 크기 비교 기호, 두 번째 숫자를 모두 입력해 주세요!")
+                        elif not (s1.isdigit() and s2.isdigit()):
+                            st.warning("숫자 입력칸에는 숫자만 적어 주세요!")
                         else:
-                            if st.session_state.m1_stage == 2:
-                                err_label = "자릿수 비교 오류"
-                                st.error("💡 아쉽지만 다시 생각해 볼까? **한 자릿수(1~9)**보다 **두 자릿수(10~99)**가 항상 더 커요!")
-                            elif st.session_state.m1_stage == 3:
-                                if (num_left // 10) != (num_right // 10):
-                                    err_label = "십의 자리 비교 오류"
-                                    st.error("💡 아쉽지만 다시 생각해 볼까? 두 자릿수는 **십의 자리(앞자리) 숫자**가 큰 쪽이 더 커요!")
-                                else:
-                                    err_label = "일의 자리 비교 오류"
-                                    st.error("💡 십의 자리 숫자가 같네요! 이럴 때는 **일의 자리(뒷자리) 숫자** 크기를 비교해 보세요!")
-                            else:
-                                err_label = "한 자릿수 크기 비교 오류"
-                                st.error("💡 아쉽지만 다시 한번 수의 순서를 떠올리며 비교해 볼까?")
+                            u1, u2 = int(s1), int(s2)
+                            recorded_expr = f"{u1} {m1_op} {u2}"
+                            target_pair = {m1_prob["n1"], m1_prob["n2"]}
                             
-                            log_attempt("수학", "수 크기 비교", f"{num_left} ○ {num_right}", user_answer, False, err_label)
+                            if {u1, u2} != target_pair:
+                                log_attempt("수학", "수 크기 비교(문장제)", m1_prob["text"], recorded_expr, False, "문장제 숫자 추출 오류", hint_used=st.session_state.m1_show_hint)
+                                st.error(f"💡 문제에 나온 두 숫자(**{m1_prob['n1']}**, **{m1_prob['n2']}**)를 양쪽 빈칸에 먼저 넣어 볼까요?")
+                            else:
+                                expected_op = ">" if u1 > u2 else ("<" if u1 < u2 else "=")
+                                if m1_op == expected_op:
+                                    log_attempt("수학", "수 크기 비교(문장제)", m1_prob["text"], recorded_expr, True, "없음", hint_used=st.session_state.m1_show_hint)
+                                    st.session_state.m1_solved = True
+                                    st.rerun()
+                                else:
+                                    err_label = "자릿수·부등호 비교 오류" if selected_math_grade == "2학년" else "부등호·크기 비교 오류"
+                                    log_attempt("수학", "수 크기 비교(문장제)", m1_prob["text"], recorded_expr, False, err_label, hint_used=st.session_state.m1_show_hint)
+                                    st.error(f"💡 숫자는 잘 찾았어요! 부등호의 벌어진 쪽(`>`)이 더 큰 수를 향해야 해요. {get_place_compare_hint(u1, u2)}")
                     
                     st.write("")
-                    if st.button("🔄 다른 숫자로 바꾸기", key="skip_m1_btn"):
-                        st.session_state.m1_pair = generate_compare_numbers(st.session_state.m1_stage, exclude_pair=(num_left, num_right))
+                    if st.button("🔄 다른 문제로 바꾸기", key="skip_m1_btn"):
+                        st.session_state.m1_prob = generate_compare_word_problem(selected_math_grade, exclude_text=m1_prob["text"])
+                        st.session_state.m1_show_hint = False
                         st.session_state.m1_q_count += 1
                         st.rerun()
                     
             # ------------------------------------------
-            # [수학 2] 차근차근 식 세우기 (문장제 + 그림 힌트)
+            # [수학 2] 차근차근 식 세우기 (1학년 덧셈·뺄셈 / 2학년 곱셈구구·덧셈·뺄셈)
             # ------------------------------------------
             elif math_choice == "2. 차근차근 식 세우기":
                 st.subheader("2. 차근차근 식 세우기")
                 
                 prob = st.session_state.m2_prob
                 q_idx = st.session_state.m2_q_count
+                op_choices = ["선택", "+", "-"] if selected_math_grade == "1학년" else ["선택", "+", "-", "×"]
                 
+                st.caption(f"📚 관련 단원: **{prob['unit']}**")
                 st.info(f"📖 **문제:** {prob['text']}")
                 
                 st.write("문제에 알맞은 숫자와 기호를 넣어 식을 세워보자!")
@@ -1483,7 +1709,7 @@ if mode == "학생용":
                 with col1:
                     num1_in = st.text_input("첫 번째 숫자", key=f"m_num1_{q_idx}")
                 with col2:
-                    op_in = st.selectbox("기호", ["선택", "+", "-"], key=f"m_op_{q_idx}")
+                    op_in = st.selectbox("기호", op_choices, key=f"m_op_{q_idx}")
                 with col3:
                     num2_in = st.text_input("두 번째 숫자", key=f"m_num2_{q_idx}")
                 with col4:
@@ -1501,36 +1727,54 @@ if mode == "학생용":
                 if st.session_state.m2_show_hint:
                     st.divider()
                     st.markdown("#### 🎨 그림 힌트")
-                    st.write("그림의 개수를 직접 세어 보고, **그림 사이의 기호(+, -)**와 **등호(=) 옆 정답**을 채워도 정답으로 인정돼요!")
                     
-                    emoji_group_1 = " ".join([prob["e1"]] * prob["n1"])
-                    emoji_group_2 = " ".join([prob["e2"]] * prob["n2"])
-                    
-                    hcol1, hcol2, hcol3, hcol4, hcol5 = st.columns([3, 2, 3, 1, 2])
-                    with hcol1:
-                        st.markdown(
-                            f"<div style='background-color: #FFF8DC; padding: 15px; border-radius: 10px; text-align: center; font-size: 32px;'>{emoji_group_1}</div>",
-                            unsafe_allow_html=True
-                        )
-                    with hcol2:
-                        hint_op_in = st.selectbox("기호 선택", ["선택", "+", "-"], key=f"m_hint_op_{q_idx}")
-                    with hcol3:
-                        st.markdown(
-                            f"<div style='background-color: #FFF8DC; padding: 15px; border-radius: 10px; text-align: center; font-size: 32px;'>{emoji_group_2}</div>",
-                            unsafe_allow_html=True
-                        )
-                    with hcol4:
-                        st.markdown("<h2 style='text-align: center; margin-top: 15px;'>=</h2>", unsafe_allow_html=True)
-                    with hcol5:
-                        hint_ans_in = st.text_input("정답 입력", key=f"m_hint_ans_{q_idx}")
+                    if prob["op"] == "×":
+                        st.write(f"**{prob['n1']}개씩 {prob['n2']}묶음** 그림을 세어 보고, 아래 **기호(`×`)**와 **정답**을 채워도 정답으로 인정돼요!")
+                        group_str = "".join([prob["e1"]] * prob["n1"])
+                        bundled_visual = " &nbsp;|&nbsp; ".join([group_str] * prob["n2"])
+                        
+                        hcol1, hcol2, hcol3, hcol4 = st.columns([4.5, 2, 1, 2])
+                        with hcol1:
+                            st.markdown(
+                                f"<div style='background-color: #FFF8DC; padding: 15px; border-radius: 10px; text-align: center; font-size: 28px;'>{bundled_visual}</div>",
+                                unsafe_allow_html=True
+                            )
+                        with hcol2:
+                            hint_op_in = st.selectbox("기호 선택", op_choices, key=f"m_hint_op_{q_idx}")
+                        with hcol3:
+                            st.markdown("<h2 style='text-align: center; margin-top: 15px;'>=</h2>", unsafe_allow_html=True)
+                        with hcol4:
+                            hint_ans_in = st.text_input("정답 입력", key=f"m_hint_ans_{q_idx}")
+                    else:
+                        st.write("그림의 개수를 직접 세어 보고, **그림 사이의 기호(+, -)**와 **등호(=) 옆 정답**을 채워도 정답으로 인정돼요!")
+                        emoji_group_1 = " ".join([prob["e1"]] * prob["n1"])
+                        emoji_group_2 = " ".join([prob["e2"]] * prob["n2"])
+                        
+                        hcol1, hcol2, hcol3, hcol4, hcol5 = st.columns([3, 2, 3, 1, 2])
+                        with hcol1:
+                            st.markdown(
+                                f"<div style='background-color: #FFF8DC; padding: 15px; border-radius: 10px; text-align: center; font-size: 32px;'>{emoji_group_1}</div>",
+                                unsafe_allow_html=True
+                            )
+                        with hcol2:
+                            hint_op_in = st.selectbox("기호 선택", op_choices, key=f"m_hint_op_{q_idx}")
+                        with hcol3:
+                            st.markdown(
+                                f"<div style='background-color: #FFF8DC; padding: 15px; border-radius: 10px; text-align: center; font-size: 32px;'>{emoji_group_2}</div>",
+                                unsafe_allow_html=True
+                            )
+                        with hcol4:
+                            st.markdown("<h2 style='text-align: center; margin-top: 15px;'>=</h2>", unsafe_allow_html=True)
+                        with hcol5:
+                            hint_ans_in = st.text_input("정답 입력", key=f"m_hint_ans_{q_idx}")
                 
                 st.write("")
                 
                 if st.session_state.m2_solved:
                     st.balloons()
                     st.success(f"🎉 참 잘했어요! **{prob['n1']} {prob['op']} {prob['n2']} = {prob['ans']}**, 정확하게 풀었네요!")
-                    if st.button("➡️ 다음 문제 풀기", type="primary", use_container_width=True):
-                        st.session_state.m2_prob = generate_word_problem(exclude_text=prob["text"])
+                    if st.button("➡️ 다음 문제 풀기", type="primary", use_container_width=True, key="next_m2_btn"):
+                        st.session_state.m2_prob = generate_word_problem(selected_math_grade, exclude_text=prob["text"])
                         st.session_state.m2_show_hint = False
                         st.session_state.m2_solved = False
                         st.session_state.m2_q_count += 1
@@ -1549,26 +1793,26 @@ if mode == "학생용":
                             err_category = ""
                             recorded_ans = ""
                             
-                            # 1) 그림 힌트 칸 검증
                             if hint_filled:
                                 recorded_ans = f"[그림 힌트] {hint_op_in} {hint_ans_in.strip()}"
                                 if hint_op_in == "선택" or hint_ans_in.strip() == "":
-                                    feedback_msg = "💡 그림 힌트의 **기호(+, -)**와 **정답** 칸을 모두 채워주세요!"
+                                    feedback_msg = "💡 그림 힌트의 **기호**와 **정답** 칸을 모두 채워주세요!"
                                 elif not hint_ans_in.strip().isdigit():
                                     feedback_msg = "💡 정답 칸에는 숫자만 입력해 주세요!"
                                 elif hint_op_in != prob["op"]:
-                                    err_category = "연산 기호(+/-) 오류"
+                                    err_category = "연산 기호(+/-/×) 오류"
                                     if prob["op"] == "+":
-                                        feedback_msg = "💡 모두 합하면 몇 개인지 묻는 문제예요. 더하기(+) 기호를 선택해 볼까요?"
+                                        feedback_msg = "💡 모두 합하면 몇 개인지 묻는 문제예요. 더하기(`+`) 기호를 선택해 볼까요?"
+                                    elif prob["op"] == "-":
+                                        feedback_msg = "💡 먹거나 주어서 줄어들거나 차이를 묻는 문제예요. 빼기(`-`) 기호를 선택해 볼까요?"
                                     else:
-                                        feedback_msg = "💡 먹거나 주어서 줄어들거나 차이를 묻는 문제예요. 빼기(-) 기호를 선택해 볼까요?"
+                                        feedback_msg = "💡 같은 수만큼 여러 묶음이 있는 문제예요. 곱하기(`×`) 기호를 선택해 볼까요?"
                                 elif int(hint_ans_in.strip()) != prob["ans"]:
-                                    err_category = "수 세기·계산 오류"
-                                    feedback_msg = "💡 기호는 정확하게 골랐어요! 위의 그림 개수를 손가락으로 하나씩 짚어가며 다시 세어볼까요?"
+                                    err_category = "곱셈구구·계산 오류" if prob["op"] == "×" else "수 세기·계산 오류"
+                                    feedback_msg = "💡 기호는 정확하게 골랐어요! 위의 그림 개수를 묶음별로 다시 세어볼까요?"
                                 else:
                                     is_correct = True
                             
-                            # 2) 기본 숫자 식 칸 검증
                             if not is_correct and main_filled:
                                 recorded_ans = f"{num1_in.strip()} {op_in} {num2_in.strip()} = {ans_in.strip()}"
                                 if num1_in.strip() == "" or op_in == "선택" or num2_in.strip() == "" or ans_in.strip() == "":
@@ -1582,20 +1826,25 @@ if mode == "학생용":
                                     u_ans = int(ans_in.strip())
                                     
                                     nums_ok = ((u_n1 == prob["n1"] and u_n2 == prob["n2"]) or
-                                               (prob["op"] == "+" and u_n1 == prob["n2"] and u_n2 == prob["n1"]))
+                                               (prob["op"] in ["+", "×"] and u_n1 == prob["n2"] and u_n2 == prob["n1"]))
                                     
                                     if not nums_ok:
                                         err_category = "문장제 숫자 추출 오류"
                                         feedback_msg = "💡 문제에 나온 두 숫자를 다시 한번 잘 살펴볼까요? 필요하다면 아래 **'힌트 보기'** 버튼을 눌러보세요!"
                                     elif op_in != prob["op"]:
-                                        err_category = "연산 기호(+/-) 오류"
+                                        err_category = "연산 기호(+/-/×) 오류"
                                         if prob["op"] == "+":
                                             feedback_msg = "💡 숫자는 잘 찾았어요! 모두 합하는 문제이니 **더하기(+)** 기호를 선택해 볼까요?"
-                                        else:
+                                        elif prob["op"] == "-":
                                             feedback_msg = "💡 숫자는 잘 찾았어요! 줄어들거나 차이를 구하는 문제이니 **빼기(-)** 기호를 선택해 볼까요?"
+                                        else:
+                                            feedback_msg = "💡 숫자는 잘 찾았어요! 같은 수씩 몇 묶음인지 구하는 문제이니 **곱하기(×)** 기호를 선택해 볼까요?"
                                     elif u_ans != prob["ans"]:
-                                        err_category = "수 세기·계산 오류"
-                                        feedback_msg = "💡 식은 아주 잘 세웠어요! 계산 결과만 다시 한번 확인해 볼까요? 아래 **'힌트 보기'**를 누르면 그림으로 세어볼 수 있어요!"
+                                        err_category = "곱셈구구·계산 오류" if prob["op"] == "×" else "수 세기·계산 오류"
+                                        if prob["op"] == "×":
+                                            feedback_msg = f"💡 곱셈식은 잘 세웠어요! **{prob['n1']}단 곱셈구구**를 차근차근 외워 보거나 아래 **'힌트 보기'**를 눌러 묶음을 세어볼까요?"
+                                        else:
+                                            feedback_msg = "💡 식은 아주 잘 세웠어요! 계산 결과만 다시 한번 확인해 볼까요? 아래 **'힌트 보기'**를 누르면 그림으로 세어볼 수 있어요!"
                                     else:
                                         is_correct = True
                             
@@ -1610,9 +1859,193 @@ if mode == "학생용":
                     
                     st.write("")
                     if st.button("🔄 다른 문제로 바꾸기", key="skip_m2_btn"):
-                        st.session_state.m2_prob = generate_word_problem(exclude_text=prob["text"])
+                        st.session_state.m2_prob = generate_word_problem(selected_math_grade, exclude_text=prob["text"])
                         st.session_state.m2_show_hint = False
                         st.session_state.m2_q_count += 1
+                        st.rerun()
+
+            # ------------------------------------------
+            # [수학 3] 숫자 읽기 (새 탭: 한자어·고유어 수 읽기 + 자릿수별 색상 피드백 + 힌트 + TTS)
+            # ------------------------------------------
+            elif math_choice == "3. 숫자 읽기":
+                st.subheader("3. 숫자 읽기")
+                
+                target_num = st.session_state.m3_num
+                m3_idx = st.session_state.m3_q_count
+                sino_ans, native_ans = format_full_readings(target_num)
+                places_info = get_place_readings(target_num)
+                
+                if target_num < 100:
+                    st.write("숫자를 한글로 읽는 **두 가지 방법**을 모두 익혀보자! (띄어쓰기를 해도 정답으로 인정돼요)")
+                else:
+                    st.write("세 자리·네 자리 수를 **천, 백, 십, 일** 자릿수에 맞게 한글로 읽어보자! (`0`이 있는 자리는 읽지 않아요)")
+                
+                # 큰 숫자 카드
+                st.markdown(
+                    f"<div style='background-color: #F8FAFC; border: 2px solid #CBD5E1; border-radius: 16px; padding: 18px; margin: 10px 0;'>"
+                    f"<h1 style='text-align: center; font-size: 88px; margin: 0; color: #0F172A; letter-spacing: 6px;'>{target_num}</h1>"
+                    f"</div>",
+                    unsafe_allow_html=True
+                )
+                
+                # 🔊 음성 듣기 & 💡 힌트 보기 버튼 바
+                if target_num < 100:
+                    b1, b2, b3 = st.columns(3)
+                    with b1:
+                        if st.button("🔊 읽기 1 소리 듣기 (일, 이, 삼...)", key=f"m3_tts1_{m3_idx}", use_container_width=True):
+                            st.session_state.m3_tts_used = True
+                            play_tts_audio(sino_ans, speed=0.82)
+                    with b2:
+                        if st.button("🔊 읽기 2 소리 듣기 (하나, 둘, 셋...)", key=f"m3_tts2_{m3_idx}", use_container_width=True):
+                            st.session_state.m3_tts_used = True
+                            play_tts_audio(native_ans, speed=0.82)
+                    with b3:
+                        hint_btn_lbl = "🙈 힌트 숨기기" if st.session_state.m3_show_hint else "💡 힌트 보기 (자릿수 쪼개기)"
+                        if st.button(hint_btn_lbl, key=f"m3_hint_btn_{m3_idx}", use_container_width=True):
+                            st.session_state.m3_show_hint = not st.session_state.m3_show_hint
+                            st.rerun()
+                else:
+                    b1, b2 = st.columns(2)
+                    with b1:
+                        if st.button("🔊 숫자 소리 들어보기", key=f"m3_tts1_{m3_idx}", use_container_width=True):
+                            st.session_state.m3_tts_used = True
+                            play_tts_audio(sino_ans, speed=0.82)
+                    with b2:
+                        hint_btn_lbl = "🙈 힌트 숨기기" if st.session_state.m3_show_hint else "💡 힌트 보기 (자릿수 쪼개기)"
+                        if st.button(hint_btn_lbl, key=f"m3_hint_btn_{m3_idx}", use_container_width=True):
+                            st.session_state.m3_show_hint = not st.session_state.m3_show_hint
+                            st.rerun()
+                
+                # 💡 자릿수 쪼개기 힌트 카드
+                if st.session_state.m3_show_hint:
+                    palette = {
+                        "천의 자리": ("#F3E8FF", "#7E22CE"),
+                        "백의 자리": ("#DBEAFE", "#1D4ED8"),
+                        "십의 자리": ("#FEF3C7", "#B45309"),
+                        "일의 자리": ("#DCFCE7", "#15803D"),
+                    }
+                    cols_hint = st.columns(len(places_info))
+                    for col_h, p in zip(cols_hint, places_info):
+                        bg_c, fg_c = palette.get(p["label"], ("#F1F5F9", "#334155"))
+                        sub_line = f"읽기 1: <b>{p['sino']}</b>" + (f"<br>읽기 2: <b>{p['native']}</b>" if p["native"] else "")
+                        with col_h:
+                            st.markdown(
+                                f"<div style='background-color: {bg_c}; border-radius: 12px; padding: 12px; text-align: center; color: {fg_c};'>"
+                                f"<div style='font-size: 13px; font-weight: 700;'>{p['label']}</div>"
+                                f"<div style='font-size: 26px; font-weight: 800; margin: 4px 0;'>{p['val']}</div>"
+                                f"<div style='font-size: 15px;'>{sub_line}</div>"
+                                f"</div>",
+                                unsafe_allow_html=True
+                            )
+                    st.write("")
+                
+                st.write("")
+                
+                # 입력칸 구성 (100 미만: 2가지 읽기 입력칸 / 100 이상: 1가지 읽기 입력칸)
+                if target_num < 100:
+                    in_c1, in_c2 = st.columns(2)
+                    with in_c1:
+                        read_in_1 = st.text_input(
+                            "✍️ 읽기 방법 1 (일, 이, 삼... 읽기)",
+                            placeholder="예: 구십오",
+                            key=f"m3_in1_{m3_idx}"
+                        )
+                    with in_c2:
+                        read_in_2 = st.text_input(
+                            "✍️ 읽기 방법 2 (하나, 둘, 셋... 읽기)",
+                            placeholder="예: 아흔다섯 (또는 아흔 다섯)",
+                            key=f"m3_in2_{m3_idx}"
+                        )
+                else:
+                    read_in_1 = st.text_input(
+                        "✍️ 한글로 숫자 읽기 (천, 백, 십, 일)",
+                        placeholder="예: 삼백사십오 / 이천사십",
+                        key=f"m3_in1_{m3_idx}"
+                    )
+                    read_in_2 = ""
+                
+                if st.session_state.m3_solved:
+                    st.balloons()
+                    if target_num < 100:
+                        st.success(f"🎉 참 잘했어요! **{target_num}**은(는) **{sino_ans}**, **{native_ans}** 두 가지 방법으로 모두 정확히 읽었어요!")
+                    else:
+                        st.success(f"🎉 참 잘했어요! **{target_num}**을(를) **{sino_ans}**(으)로 정확하게 읽었어요!")
+                    
+                    if st.button("➡️ 다음 숫자 읽기", type="primary", use_container_width=True, key="next_m3_btn"):
+                        st.session_state.m3_num = generate_read_number(selected_math_grade, exclude_num=target_num)
+                        st.session_state.m3_show_hint = False
+                        st.session_state.m3_tts_used = False
+                        st.session_state.m3_solved = False
+                        st.session_state.m3_q_count += 1
+                        st.rerun()
+                else:
+                    if st.button("정답 확인하기", key="math_btn_3", type="primary"):
+                        if target_num < 100:
+                            r1 = read_in_1.strip()
+                            r2 = read_in_2.strip()
+                            if r1 == "" or r2 == "":
+                                st.warning("읽기 방법 1과 읽기 방법 2 빈칸을 모두 채워 주세요! (예: 구십오 / 아흔다섯)")
+                            else:
+                                c1 = r1.replace(" ", "")
+                                c2 = r2.replace(" ", "")
+                                # 두 칸에 각각 한자어·고유어 읽기를 바르게 적었는지 확인 (순서 바꿔 입력한 경우도 허용)
+                                if {c1, c2} == {sino_ans, native_ans}:
+                                    log_attempt("수학", "숫자 읽기", str(target_num), f"{r1} / {r2}", True, "없음", hint_used=st.session_state.m3_show_hint, tts_used=st.session_state.m3_tts_used)
+                                    st.session_state.m3_solved = True
+                                    st.rerun()
+                                else:
+                                    ok1, wrong1, html1 = diagnose_reading_attempt(target_num, r1, "sino")
+                                    ok2, wrong2, html2 = diagnose_reading_attempt(target_num, r2, "native")
+                                    
+                                    all_wrong = list(dict.fromkeys(wrong1 + wrong2))
+                                    if "십의 자리" in all_wrong and "일의 자리" in all_wrong:
+                                        err_summary = "십의 자리와 일의 자리를 둘 다 잘못 읽었어요!"
+                                        err_cat = "십의 자리·일의 자리 읽기 오류"
+                                    elif "십의 자리" in all_wrong:
+                                        err_summary = "십의 자리를 잘못 읽었어요!"
+                                        err_cat = "십의 자리 읽기 오류"
+                                    elif "일의 자리" in all_wrong:
+                                        err_summary = "일의 자리를 잘못 읽었어요!"
+                                        err_cat = "일의 자리 읽기 오류"
+                                    else:
+                                        err_summary = "자릿수에 맞게 다시 읽어볼까요?"
+                                        err_cat = "숫자 읽기 오류"
+                                    
+                                    log_attempt("수학", "숫자 읽기", str(target_num), f"{r1} / {r2}", False, err_cat, hint_used=st.session_state.m3_show_hint, tts_used=st.session_state.m3_tts_used)
+                                    st.error(f"💡 **{err_summary}** 아래 자릿수별 색깔 표시를 확인해 보세요!")
+                                    
+                                    if not ok1:
+                                        st.markdown(f"<div style='background:#FEF2F2; padding:10px 14px; border-radius:10px; margin-bottom:6px;'><b>읽기 1 분석:</b> {html1}</div>", unsafe_allow_html=True)
+                                    else:
+                                        st.markdown(f"<div style='background:#F0FDF4; padding:10px 14px; border-radius:10px; margin-bottom:6px; color:#16A34A;'><b>✔ 읽기 1({r1})은 정확해요!</b></div>", unsafe_allow_html=True)
+                                        
+                                    if not ok2:
+                                        st.markdown(f"<div style='background:#FEF2F2; padding:10px 14px; border-radius:10px;'><b>읽기 2 분석:</b> {html2}</div>", unsafe_allow_html=True)
+                                    else:
+                                        st.markdown(f"<div style='background:#F0FDF4; padding:10px 14px; border-radius:10px; color:#16A34A;'><b>✔ 읽기 2({r2})는 정확해요!</b></div>", unsafe_allow_html=True)
+                        else:
+                            r1 = read_in_1.strip()
+                            if r1 == "":
+                                st.warning("숫자를 한글로 읽어서 입력해 주세요!")
+                            else:
+                                ok1, wrong1, html1 = diagnose_reading_attempt(target_num, r1, "sino")
+                                if ok1:
+                                    log_attempt("수학", "숫자 읽기", str(target_num), r1, True, "없음", hint_used=st.session_state.m3_show_hint, tts_used=st.session_state.m3_tts_used)
+                                    st.session_state.m3_solved = True
+                                    st.rerun()
+                                else:
+                                    wrong_str = ", ".join(wrong1) if wrong1 else "자릿수"
+                                    err_cat = f"{wrong1[0]} 읽기 오류" if len(wrong1) == 1 else "다중 자릿수 읽기 오류"
+                                    log_attempt("수학", "숫자 읽기", str(target_num), r1, False, err_cat, hint_used=st.session_state.m3_show_hint, tts_used=st.session_state.m3_tts_used)
+                                    st.error(f"💡 **{wrong_str}** 부분을 잘못 읽었어요! 아래 색깔 표시를 확인해 보세요!")
+                                    st.markdown(f"<div style='background:#FEF2F2; padding:10px 14px; border-radius:10px;'><b>자릿수별 분석:</b> {html1}</div>", unsafe_allow_html=True)
+                    
+                    st.write("")
+                    if st.button("🔄 다른 숫자로 바꾸기", key="skip_m3_btn"):
+                        st.session_state.m3_num = generate_read_number(selected_math_grade, exclude_num=target_num)
+                        st.session_state.m3_show_hint = False
+                        st.session_state.m3_tts_used = False
+                        st.session_state.m3_q_count += 1
                         st.rerun()
 
 # ==========================================
@@ -1636,9 +2069,6 @@ elif mode == "교사용":
     else:
         raw_df = pd.DataFrame(st.session_state.learning_logs)
         
-        # ------------------------------------------
-        # [필터 영역] 학년별 / 반별 / 학생별 조회
-        # ------------------------------------------
         st.subheader("🔍 대상 학생 필터링")
         f_col1, f_col2, f_col3 = st.columns(3)
         
@@ -1662,9 +2092,6 @@ elif mode == "교사용":
         
         st.divider()
         
-        # ------------------------------------------
-        # 1. 핵심 지표(KPI) 요약
-        # ------------------------------------------
         target_title = selected_student if selected_student != "전체 학생" else f"{selected_grade} / {selected_class} 전체"
         st.subheader(f"📌 학습 요약 ({target_title})")
         
@@ -1686,9 +2113,6 @@ elif mode == "교사용":
         
         st.divider()
         
-        # ------------------------------------------
-        # 2. 학생별 종합 성취도 비교표 (여러 학생이 선택된 경우)
-        # ------------------------------------------
         if selected_student == "전체 학생":
             st.subheader("🧑‍🎓 학생별 학습 현황 한눈에 보기")
             summary_rows = []
@@ -1724,9 +2148,6 @@ elif mode == "교사용":
             st.dataframe(summary_df, use_container_width=True, hide_index=True)
             st.divider()
         
-        # ------------------------------------------
-        # 3. 영역별 오류 유형 시각화 분석
-        # ------------------------------------------
         st.subheader("📈 영역별 오답 원인 분석")
         chart_col1, chart_col2 = st.columns(2)
         
@@ -1756,9 +2177,6 @@ elif mode == "교사용":
                 
         st.divider()
         
-        # ------------------------------------------
-        # 4. 개별화 지도(IEP) 맞춤형 교육 처방 제안
-        # ------------------------------------------
         st.subheader("💡 누적 데이터 기반 맞춤형 지도 제안")
         guide_col1, guide_col2 = st.columns(2)
         
@@ -1767,17 +2185,17 @@ elif mode == "교사용":
             if len(kr_errors) > 0:
                 top_kr_err = kr_errors["오류 유형"].value_counts().idxmax()
                 if "자음" in top_kr_err:
-                    st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n예사소리(`ㅂ, ㄷ, ㄱ`)와 거센소리(`ㅍ, ㅌ, ㅋ`) 변별에 어려움이 보입니다. 목에 손을 대고 바람이 터지는 느낌을 비교하며 1단계 단음절 카드를 반복 연습하도록 지도해 주세요.")
+                    st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n예사소리(`ㅂ, ㄷ, ㄱ`)와 거센소리(`ㅍ, ㅌ, ㅋ`) 변별에 어려움이 보입니다. 목에 손을 대고 바람이 터지는 느낌을 비교하며 한 글자 낱말을 반복 발음하도록 지도해 주세요.")
                 elif "모음" in top_kr_err:
                     st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n입술 모양에 따른 단모음(`ㅗ/ㅜ`, `ㅏ/ㅓ`) 구별이 흔들리고 있습니다. 거울을 보며 입 모양 크기를 과장해 소리 내는 조음 훈련을 권장합니다.")
                 elif "받침" in top_kr_err:
                     st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n끝소리(종성)를 탈락시키고 모음으로만 발음하는 경향이 있습니다. 글자 끝에서 혀나 입술을 닫아 소리를 멈추는 연습이 필요합니다.")
-                elif "문단" in top_kr_err:
-                    st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n긴 문장을 연속해 읽을 때 시선 추적이나 호흡 조절이 흔들려 낱말을 건너뛰는 경향이 있습니다. 먼저 **음성 자료 듣기**로 전체 흐름을 익힌 뒤, 문장별 끊어 읽기 도움선을 보며 한 문장씩 따라 읽도록 지도해 주세요.")
+                elif "긴 글" in top_kr_err:
+                    st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n긴 문장을 연속해 읽을 때 시선 추적이나 호흡 조절이 흔들려 낱말을 건너뛰는 경향이 있습니다. 먼저 **음성 자료 듣기**로 전체 흐름을 익힌 뒤, 의미단위(`/`) 끊어 읽기 표시를 보며 한 문장씩 따라 읽도록 지도해 주세요.")
                 else:
-                    st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n조사나 어절 경계를 붙여 읽어 문장 의미 파악에 오류가 발생합니다. 빗금(`/`)이 표시된 2어절 문장부터 끊어 읽는 호흡 훈련을 진행해 주세요.")
+                    st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n의미단위 경계를 무시하고 붙여 읽거나 어절 중간에서 끊어 읽어 문장 의미 파악에 오류가 발생합니다. 의미단위(`/`) 표시를 켜고 빗금 위치에서만 숨을 고르는 호흡 훈련을 진행해 주세요.")
             elif len(kr_df) > 0:
-                st.info("**[국어 지도 안내]** 현재까지 읽기 정확도가 매우 우수합니다. 2학년 수준 4문장 문단 읽기로 확장해 읽기 유창성을 길러주세요.")
+                st.info("**[국어 지도 안내]** 현재까지 읽기 정확도가 매우 우수합니다. 긴 문단 읽기로 확장해 읽기 유창성을 길러주세요.")
             else:
                 st.info("**[국어 지도 안내]** 국어 학습 기록이 쌓이면 맞춤형 지도 방안이 표시됩니다.")
                 
@@ -1786,22 +2204,21 @@ elif mode == "교사용":
             hint_used_cnt = len(math_df[math_df["힌트 사용"] != "미사용"])
             if len(math_errors) > 0:
                 top_math_err = math_errors["오류 유형"].value_counts().idxmax()
-                if "자릿수" in top_math_err or "십의 자리" in top_math_err:
-                    st.warning(f"**[수학 집중 지도: {top_math_err}]**\n\n수의 자릿값 개념보다 개별 숫자의 크기(`9 > 1`)만 보고 판단하는 오류가 나타납니다. 십 모형(10개 묶음)과 낱개 모형을 나란히 놓고 비교하는 구체물 활동을 병행해 주세요.")
+                if "자릿수" in top_math_err or "읽기 오류" in top_math_err:
+                    st.warning(f"**[수학 집중 지도: {top_math_err}]**\n\n자릿값(천·백·십·일의 자리) 개념과 수 읽기 연결에 어려움이 보입니다. 수 모형(천·백·십·일 모형)으로 자릿수마다 쪼개어 읽는 연습을 병행해 주세요.")
+                elif "곱셈구구" in top_math_err:
+                    st.warning(f"**[수학 집중 지도: {top_math_err}]**\n\n묶어 세기와 곱셈구구 연결에 오류가 나타납니다. 그림 힌트에서 같은 개수씩 묶어 뛰어 세는 활동부터 단계적으로 지도해 주세요.")
                 elif "연산 기호" in top_math_err:
-                    st.warning(f"**[수학 집중 지도: {top_math_err}]**\n\n문장제 속 상황을 덧셈(`+`)과 뺄셈(`-`) 기호로 연결하는 데 혼동이 있습니다. '모두', '더 왔습니다'와 '먹었습니다', '남은' 같은 핵심 어휘에 동그라미 치며 식을 세우도록 지도해 주세요.")
+                    st.warning(f"**[수학 집중 지도: {top_math_err}]**\n\n문장제 속 상황을 덧셈(`+`), 뺄셈(`-`), 곱셈(`×`) 기호로 연결하는 데 혼동이 있습니다. '모두', '남은', '~씩 몇 묶음' 같은 핵심 어휘에 표시하며 식을 세우도록 지도해 주세요.")
                 else:
-                    st.warning(f"**[수학 집중 지도: {top_math_err}]**\n\n식은 바르게 세웠으나 수 세기 과정에서 일대일 대응 오류가 발생합니다. 현재 그림 힌트를 **{hint_used_cnt}회** 활용했으므로, 화면 속 그림을 하나씩 짚으며 세는 연습을 충분히 제공해 주세요.")
+                    st.warning(f"**[수학 집중 지도: {top_math_err}]**\n\n문장제 속 수의 크기를 비교하거나 식을 세우는 과정에서 오류가 발생했습니다. 현재 도움 기능을 **{hint_used_cnt}회** 활용했으므로, 자릿수·그림 힌트를 통해 구체적으로 확인하도록 지도해 주세요.")
             elif len(math_df) > 0:
-                st.info(f"**[수학 지도 안내]** 수 크기 비교 및 문장제 식 세우기를 안정적으로 수행하고 있습니다. (도움 기능 활용: {hint_used_cnt}회)")
+                st.info(f"**[수학 지도 안내]** 수 크기 비교, 문장제 식 세우기 및 숫자 읽기를 안정적으로 수행하고 있습니다. (도움 기능 활용: {hint_used_cnt}회)")
             else:
                 st.info("**[수학 지도 안내]** 수학 학습 기록이 쌓이면 맞춤형 지도 방안이 표시됩니다.")
                 
         st.divider()
         
-        # ------------------------------------------
-        # 5. 상세 학습 이력 테이블 및 CSV 내보내기
-        # ------------------------------------------
         st.subheader("📋 상세 풀이 이력")
         
         filter_subj = st.radio("영역별 필터:", ["전체", "국어", "수학"], horizontal=True)
