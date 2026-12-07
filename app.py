@@ -6,7 +6,6 @@ from datetime import datetime, timezone, timedelta
 from difflib import SequenceMatcher
 import pandas as pd
 import tempfile
-import inspect
 import base64
 import struct
 import wave
@@ -451,28 +450,69 @@ def count_speech_bursts(wav_bytes: bytes, silence_sec_threshold: float = 0.55) -
 
 # ==========================================
 # 0-2. 음성 자료 지원(TTS 읽어주기) 헬퍼
+#      - 앞부분 잘림 방지를 위해 0.3초 무음 패딩 추가
+#      - 자동 재생(autoplay) 없이 재생 버튼(▶)을 눌러 재생
 # ==========================================
-def play_tts_audio(text_to_read: str, speed: float = 0.82):
-    """텍스트를 초등 저학년 속도에 맞춰 음성(MP3)으로 변환해 재생"""
+def _prepend_silence_to_wav(wav_bytes: bytes, silence_sec: float = 0.3) -> bytes:
+    """WAV 오디오 앞부분에 무음 구간을 삽입해 재생 시작 시 첫 음절 잘림 방지"""
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf_in:
+        nchannels = wf_in.getnchannels()
+        sampwidth = wf_in.getsampwidth()
+        framerate = wf_in.getframerate()
+        frames = wf_in.readframes(wf_in.getnframes())
+    
+    silence_bytes = b"\x00" * (int(framerate * silence_sec) * nchannels * sampwidth)
+    out_buf = io.BytesIO()
+    with wave.open(out_buf, "wb") as wf_out:
+        wf_out.setnchannels(nchannels)
+        wf_out.setsampwidth(sampwidth)
+        wf_out.setframerate(framerate)
+        wf_out.writeframes(silence_bytes + frames)
+    return out_buf.getvalue()
+
+def prepare_tts_audio(slot_key: str, text_to_read: str, speed: float = 0.82, label: str = ""):
+    """텍스트를 음성으로 변환해 세션에 저장 (자동 재생하지 않고 플레이어 준비)"""
     if "tts_cache" not in st.session_state:
         st.session_state.tts_cache = {}
+    if "active_tts" not in st.session_state:
+        st.session_state.active_tts = {}
     
-    cache_key = f"{speed}:{text_to_read}"
+    cache_key = f"wav_pad03:{speed}:{text_to_read}"
     if cache_key not in st.session_state.tts_cache:
         with st.spinner("🔊 선생님 목소리를 준비하고 있어요..."):
-            speech = client.audio.speech.create(
-                model="tts-1",
-                voice="nova",
-                input=text_to_read,
-                speed=speed
-            )
-            st.session_state.tts_cache[cache_key] = speech.content
-            
-    audio_bytes = st.session_state.tts_cache[cache_key]
-    if "autoplay" in inspect.signature(st.audio).parameters:
-        st.audio(audio_bytes, format="audio/mp3", autoplay=True)
-    else:
-        st.audio(audio_bytes, format="audio/mp3")
+            try:
+                speech = client.audio.speech.create(
+                    model="tts-1",
+                    voice="nova",
+                    input=text_to_read,
+                    speed=speed,
+                    response_format="wav"
+                )
+                padded_wav = _prepend_silence_to_wav(speech.content, silence_sec=0.3)
+                st.session_state.tts_cache[cache_key] = (padded_wav, "audio/wav")
+            except Exception:
+                speech = client.audio.speech.create(
+                    model="tts-1",
+                    voice="nova",
+                    input=text_to_read,
+                    speed=speed
+                )
+                st.session_state.tts_cache[cache_key] = (speech.content, "audio/mp3")
+    
+    audio_bytes, audio_fmt = st.session_state.tts_cache[cache_key]
+    st.session_state.active_tts[slot_key] = {
+        "bytes": audio_bytes,
+        "format": audio_fmt,
+        "label": label
+    }
+
+def render_tts_player(slot_key: str):
+    """준비된 음성이 있으면 자동 재생 없이 플레이어를 표시해 사용자가 재생 버튼(▶)을 눌러 듣도록 제공"""
+    active = st.session_state.get("active_tts", {}).get(slot_key)
+    if active:
+        label_prefix = f"**[{active['label']}]** " if active.get("label") else ""
+        st.caption(f"👇 {label_prefix}아래 플레이어의 **재생 버튼(▶)**을 눌러 소리를 들어보세요!")
+        st.audio(active["bytes"], format=active["format"])
 
 # ==========================================
 # 1. 비슷한 글자 찾기 데이터 (초등 1·2학년 교과서 및 일상생활 한 글자 낱말 통합)
@@ -1079,6 +1119,9 @@ if "student_info" not in st.session_state:
 if "learning_logs" not in st.session_state:
     st.session_state.learning_logs = []
 
+if "active_tts" not in st.session_state:
+    st.session_state.active_tts = {}
+
 # [국어 1] 비슷한 글자 찾기 상태
 if "k1_streak" not in st.session_state:
     st.session_state.k1_streak = 0
@@ -1183,6 +1226,8 @@ def reset_math_for_grade(grade: str):
     st.session_state.m3_q_count += 1
 
 def reset_student_progress():
+    st.session_state.active_tts = {}
+    
     st.session_state.k1_streak = 0
     st.session_state.k1_target = generate_word()
     st.session_state.k1_solved = False
@@ -1294,6 +1339,7 @@ if mode == "학생용":
                 
                 target_word = st.session_state.k1_target
                 t_cho, t_jung, t_jong = decompose_syllable(target_word)
+                k1_slot = f"k1_{st.session_state.k1_q_count}"
                 
                 st.markdown(
                     f"<div style='background-color: #F8FAFC; border: 2px solid #CBD5E1; border-radius: 16px; padding: 14px; margin: 10px 0;'>"
@@ -1304,7 +1350,9 @@ if mode == "학생용":
                 
                 if st.button("🔊 글자 소리 들어보기", key=f"k1_tts_btn_{st.session_state.k1_q_count}", use_container_width=True):
                     st.session_state.k1_tts_used = True
-                    play_tts_audio(target_word, speed=0.8)
+                    prepare_tts_audio(k1_slot, target_word, speed=0.8, label="글자 소리")
+                
+                render_tts_player(k1_slot)
                 
                 st.write("")
                 
@@ -1433,6 +1481,7 @@ if mode == "학생용":
                 
                 target_sentence = st.session_state.k2_target
                 slashed_sentence = format_slash_hint(target_sentence)
+                k2_slot = f"k2_{st.session_state.k2_q_count}"
                 
                 if st.session_state.show_slash_hint:
                     st.markdown(
@@ -1455,12 +1504,14 @@ if mode == "학생용":
                     if st.button("🔊 의미단위로 끊어 소리 듣기", key=f"k2_tts_btn_{st.session_state.k2_q_count}", use_container_width=True):
                         st.session_state.k2_tts_used = True
                         phrased_text = format_phrased_tts_text(target_sentence)
-                        play_tts_audio(phrased_text, speed=0.8)
+                        prepare_tts_audio(k2_slot, phrased_text, speed=0.8, label="의미단위 끊어 읽기")
                 with sup_c2:
                     slash_btn_label = "📖 의미단위(/) 표시 숨기기" if st.session_state.show_slash_hint else "✂️ 의미단위(/) 끊어 읽기 표시 보기"
                     if st.button(slash_btn_label, key=f"k2_slash_toggle_{st.session_state.k2_q_count}", use_container_width=True):
                         st.session_state.show_slash_hint = not st.session_state.show_slash_hint
                         st.rerun()
+                
+                render_tts_player(k2_slot)
                 
                 st.write("")
                 
@@ -1575,6 +1626,7 @@ if mode == "학생용":
                 para_item = st.session_state.k3_target
                 sentences = para_item["sentences"]
                 full_paragraph = " ".join(sentences)
+                k3_slot = f"k3_{st.session_state.k3_q_count}"
                 
                 st.caption(f"📚 관련 단원: **{para_item['unit']}** ({len(sentences)}문장)")
                 st.write("의미단위(`/`)와 문장 끝(`.`, `!`)에서 숨을 고르며 글의 내용을 생각하면서 읽어보자!")
@@ -1597,12 +1649,14 @@ if mode == "학생용":
                 with btn_c1:
                     if st.button("🔊 문단 전체 소리 들어보기", key=f"k3_tts_btn_{st.session_state.k3_q_count}", use_container_width=True):
                         st.session_state.k3_tts_used = True
-                        play_tts_audio(full_paragraph, speed=0.82)
+                        prepare_tts_audio(k3_slot, full_paragraph, speed=0.82, label="문단 전체 읽기")
                 with btn_c2:
                     guide_label = "📖 원래 문단 모양으로 보기" if st.session_state.k3_show_guide else "✂️ 의미단위(/) 끊어 읽기 표시 보기"
                     if st.button(guide_label, key=f"k3_guide_btn_{st.session_state.k3_q_count}", use_container_width=True):
                         st.session_state.k3_show_guide = not st.session_state.k3_show_guide
                         st.rerun()
+                
+                render_tts_player(k3_slot)
                 
                 st.write("")
                 
@@ -1973,6 +2027,7 @@ if mode == "학생용":
                 
                 target_num = st.session_state.m3_num
                 m3_idx = st.session_state.m3_q_count
+                m3_slot = f"m3_{m3_idx}"
                 sino_ans, native_ans = format_full_readings(target_num)
                 places_info = get_place_readings(target_num)
                 
@@ -1993,11 +2048,11 @@ if mode == "학생용":
                     with b1:
                         if st.button("🔊 읽기 1 소리 듣기 (일, 이, 삼...)", key=f"m3_tts1_{m3_idx}", use_container_width=True):
                             st.session_state.m3_tts_used = True
-                            play_tts_audio(sino_ans, speed=0.82)
+                            prepare_tts_audio(m3_slot, sino_ans, speed=0.82, label="읽기 1: 일, 이, 삼...")
                     with b2:
                         if st.button("🔊 읽기 2 소리 듣기 (하나, 둘, 셋...)", key=f"m3_tts2_{m3_idx}", use_container_width=True):
                             st.session_state.m3_tts_used = True
-                            play_tts_audio(native_ans, speed=0.82)
+                            prepare_tts_audio(m3_slot, native_ans, speed=0.82, label="읽기 2: 하나, 둘, 셋...")
                     with b3:
                         hint_btn_lbl = "🙈 힌트 숨기기" if st.session_state.m3_show_hint else "💡 힌트 보기 (자릿수 쪼개기)"
                         if st.button(hint_btn_lbl, key=f"m3_hint_btn_{m3_idx}", use_container_width=True):
@@ -2008,12 +2063,14 @@ if mode == "학생용":
                     with b1:
                         if st.button("🔊 숫자 소리 들어보기", key=f"m3_tts1_{m3_idx}", use_container_width=True):
                             st.session_state.m3_tts_used = True
-                            play_tts_audio(sino_ans, speed=0.82)
+                            prepare_tts_audio(m3_slot, sino_ans, speed=0.82, label="숫자 읽기 소리")
                     with b2:
                         hint_btn_lbl = "🙈 힌트 숨기기" if st.session_state.m3_show_hint else "💡 힌트 보기 (자릿수 쪼개기)"
                         if st.button(hint_btn_lbl, key=f"m3_hint_btn_{m3_idx}", use_container_width=True):
                             st.session_state.m3_show_hint = not st.session_state.m3_show_hint
                             st.rerun()
+                
+                render_tts_player(m3_slot)
                 
                 if st.session_state.m3_show_hint:
                     palette = {
