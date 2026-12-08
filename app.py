@@ -6,7 +6,6 @@ from datetime import datetime, timezone, timedelta
 from difflib import SequenceMatcher
 import pandas as pd
 import tempfile
-import hashlib
 import base64
 import struct
 import wave
@@ -29,7 +28,7 @@ client = OpenAI(api_key=API_KEY)
 st.set_page_config(page_title="맞춤형 기초학력 지원 앱", layout="wide")
 
 # ==========================================
-# 0. 커스텀 녹음기 (1초 지연 빨간불 점등 + 실시간 음파 파형 + Streamlit Cloud 호환 JSON 전송)
+# 0. 커스텀 녹음기 (1초 지연 빨간불 점등 + 실시간 음파 파형)
 # ==========================================
 RECORDER_HTML = """<!DOCTYPE html>
 <html lang="ko">
@@ -122,36 +121,18 @@ RECORDER_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
-  let isComponentReady = false;
-  let retrySendTimer = null;
-
   function sendToStreamlit(type, data) {
     window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
   }
   function setFrameHeight() {
     sendToStreamlit("streamlit:setFrameHeight", { height: document.body.scrollHeight + 8 });
   }
-
   window.addEventListener("message", function(event) {
     if (event.data && event.data.type === "streamlit:render") {
-      isComponentReady = true;
-      if (retrySendTimer) {
-        clearTimeout(retrySendTimer);
-        retrySendTimer = null;
-      }
       setFrameHeight();
     }
   });
-
-  // Streamlit 호스트가 준비될 때까지 componentReady 신호 반복 전송
   sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
-  const readyPoll = setInterval(function() {
-    if (isComponentReady) {
-      clearInterval(readyPoll);
-    } else {
-      sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
-    }
-  }, 150);
   setTimeout(setFrameHeight, 80);
 
   const card = document.getElementById("card");
@@ -284,17 +265,10 @@ RECORDER_HTML = """<!DOCTYPE html>
 
   async function startRecording() {
     errMsg.style.display = "none";
-    if (retrySendTimer) {
-      clearTimeout(retrySendTimer);
-      retrySendTimer = null;
-    }
     try {
       mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       audioCtx = new AudioContextClass();
-      if (audioCtx.state === "suspended") {
-        await audioCtx.resume();
-      }
       inputSampleRate = audioCtx.sampleRate;
 
       const source = audioCtx.createMediaStreamSource(mediaStream);
@@ -357,14 +331,12 @@ RECORDER_HTML = """<!DOCTYPE html>
     const prevState = state;
     state = "idle";
 
-    try {
-      if (processor) { processor.disconnect(); processor = null; }
-      if (mediaStream) {
-        mediaStream.getTracks().forEach(t => t.stop());
-        mediaStream = null;
-      }
-      if (audioCtx) { audioCtx.close(); audioCtx = null; }
-    } catch (cleanupErr) {}
+    if (processor) { processor.disconnect(); processor = null; }
+    if (mediaStream) {
+      mediaStream.getTracks().forEach(t => t.stop());
+      mediaStream = null;
+    }
+    if (audioCtx) { audioCtx.close(); audioCtx = null; }
 
     card.className = "rec-card";
     led.className = "led";
@@ -378,48 +350,25 @@ RECORDER_HTML = """<!DOCTYPE html>
       return;
     }
 
-    try {
-      statusText.textContent = "✅ 녹음 완료! AI 선생님이 확인하고 있어요...";
+    statusText.textContent = "✅ 녹음 완료! AI 선생님이 확인하고 있어요...";
 
-      let totalLen = 0;
-      for (const chunk of pcmChunks) totalLen += chunk.length;
-      const merged = new Float32Array(totalLen);
-      let offset = 0;
-      for (const chunk of pcmChunks) {
-        merged.set(chunk, offset);
-        offset += chunk.length;
-      }
-
-      const downsampled = downsampleBuffer(merged, inputSampleRate, 16000);
-      const wavBuffer = encodeWAV(downsampled, 16000);
-      const b64 = arrayBufferToBase64(wavBuffer);
-      const payload = { b64: b64, nonce: String(Date.now()) };
-
-      if (!isComponentReady) {
-        sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
-      }
-      sendToStreamlit("streamlit:setComponentValue", {
-        value: payload,
-        dataType: "json"
-      });
-
-      // 3초 내 Streamlit 응답이 없으면 연결 신호와 데이터를 한 번 더 자동 재전송
-      retrySendTimer = setTimeout(function() {
-        sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
-        setTimeout(function() {
-          sendToStreamlit("streamlit:setComponentValue", {
-            value: payload,
-            dataType: "json"
-          });
-        }, 150);
-      }, 3000);
-
-    } catch (sendErr) {
-      statusText.textContent = "⚠️ 녹음 전송 중 오류가 발생했어요. 다시 눌러서 녹음해 주세요!";
-      errMsg.textContent = "상세 오류: " + sendErr.message;
-      errMsg.style.display = "block";
-      setFrameHeight();
+    let totalLen = 0;
+    for (const chunk of pcmChunks) totalLen += chunk.length;
+    const merged = new Float32Array(totalLen);
+    let offset = 0;
+    for (const chunk of pcmChunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
     }
+
+    const downsampled = downsampleBuffer(merged, inputSampleRate, 16000);
+    const wavBuffer = encodeWAV(downsampled, 16000);
+    const b64 = arrayBufferToBase64(wavBuffer);
+
+    sendToStreamlit("streamlit:setComponentValue", {
+      value: { b64: b64, nonce: String(Date.now()) },
+      dataType: "json"
+    });
   }
 
   actionBtn.addEventListener("click", function() {
@@ -436,38 +385,23 @@ RECORDER_HTML = """<!DOCTYPE html>
 
 @st.cache_resource
 def get_waveform_recorder_component():
-    comp_dir = os.path.join(tempfile.gettempdir(), "kst_waveform_recorder_v4")
+    comp_dir = os.path.join(tempfile.gettempdir(), "kst_waveform_recorder_v2")
     os.makedirs(comp_dir, exist_ok=True)
     index_path = os.path.join(comp_dir, "index.html")
     with open(index_path, "w", encoding="utf-8") as f:
         f.write(RECORDER_HTML)
-    return components.declare_component("kst_waveform_recorder_v4", path=comp_dir)
+    return components.declare_component("kst_waveform_recorder_v2", path=comp_dir)
 
 waveform_recorder = get_waveform_recorder_component()
 
 def render_waveform_mic(key: str):
-    """커스텀 파형 녹음기 + 예비 기본 마이크(st.audio_input) 중 새로 입력된 WAV 바이트를 반환"""
+    """새로운 녹음이 완료되었을 때만 WAV 바이트를 반환"""
     res = waveform_recorder(key=key, default=None)
     if isinstance(res, dict) and res.get("b64") and res.get("nonce"):
         nonce_key = f"_handled_nonce_{key}"
         if st.session_state.get(nonce_key) != res["nonce"]:
             st.session_state[nonce_key] = res["nonce"]
             return base64.b64decode(res["b64"])
-
-    # 브라우저/아이프레임 환경에서 커스텀 녹음기가 차단될 때를 대비한 예비 기본 마이크
-    try:
-        native_audio = st.audio_input("🎙️ 예비 기본 마이크 (위 버튼이 작동하지 않을 때 눌러서 녹음하세요)", key=f"native_{key}")
-        if native_audio is not None:
-            raw_bytes = native_audio.getvalue()
-            if raw_bytes:
-                audio_hash = hashlib.md5(raw_bytes).hexdigest()
-                hash_key = f"_handled_native_hash_{key}"
-                if st.session_state.get(hash_key) != audio_hash:
-                    st.session_state[hash_key] = audio_hash
-                    return raw_bytes
-    except Exception:
-        pass
-
     return None
 
 # ==========================================
@@ -696,6 +630,8 @@ def render_intra_pause_feedback(violations: list[dict]):
 
 # ==========================================
 # 0-2. 음성 자료 지원(TTS 읽어주기) 헬퍼
+#      - 앞부분 잘림 방지를 위해 0.3초 무음 패딩 추가
+#      - 자동 재생(autoplay) 없이 재생 버튼(▶)을 눌러 재생
 # ==========================================
 def _prepend_silence_to_wav(wav_bytes: bytes, silence_sec: float = 0.3) -> bytes:
     """WAV 오디오 앞부분에 무음 구간을 삽입해 재생 시작 시 첫 음절 잘림 방지"""
