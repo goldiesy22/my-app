@@ -121,18 +121,43 @@ RECORDER_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
+  let isStreamlitReady = false;
+  let readyInterval = null;
+
   function sendToStreamlit(type, data) {
     window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
   }
+
   function setFrameHeight() {
     sendToStreamlit("streamlit:setFrameHeight", { height: document.body.scrollHeight + 8 });
   }
+
+  function notifyReady() {
+    sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+  }
+
   window.addEventListener("message", function(event) {
     if (event.data && event.data.type === "streamlit:render") {
+      isStreamlitReady = true;
+      if (readyInterval) {
+        clearInterval(readyInterval);
+        readyInterval = null;
+      }
       setFrameHeight();
     }
   });
-  sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+
+  // Streamlit 부모 프레임이 준비될 때까지 componentReady 핸드셰이크 보장
+  notifyReady();
+  window.addEventListener("load", notifyReady);
+  readyInterval = setInterval(function() {
+    if (isStreamlitReady) {
+      clearInterval(readyInterval);
+      readyInterval = null;
+      return;
+    }
+    notifyReady();
+  }, 200);
   setTimeout(setFrameHeight, 80);
 
   const card = document.getElementById("card");
@@ -146,6 +171,7 @@ RECORDER_HTML = """<!DOCTYPE html>
   let state = "idle";
   let audioCtx = null;
   let mediaStream = null;
+  let sourceNode = null;
   let analyser = null;
   let processor = null;
   let pcmChunks = [];
@@ -154,6 +180,12 @@ RECORDER_HTML = """<!DOCTYPE html>
   let secTimer = null;
   let elapsedSec = 0;
   let animId = null;
+
+  function showError(msg) {
+    errMsg.textContent = msg;
+    errMsg.style.display = "block";
+    setFrameHeight();
+  }
 
   function drawIdleWave() {
     const w = canvas.width;
@@ -266,12 +298,21 @@ RECORDER_HTML = """<!DOCTYPE html>
   async function startRecording() {
     errMsg.style.display = "none";
     try {
-      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       audioCtx = new AudioContextClass();
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume();
+      }
       inputSampleRate = audioCtx.sampleRate;
 
-      const source = audioCtx.createMediaStreamSource(mediaStream);
+      sourceNode = audioCtx.createMediaStreamSource(mediaStream);
       analyser = audioCtx.createAnalyser();
       analyser.fftSize = 1024;
       analyser.smoothingTimeConstant = 0.8;
@@ -280,13 +321,20 @@ RECORDER_HTML = """<!DOCTYPE html>
       pcmChunks = [];
 
       processor.onaudioprocess = function(e) {
-        if (state === "warming" || state === "recording") {
+        if (state === "warming") {
+          // 예열 중에는 최근 2개 청크(~0.18초)만 유지해 첫 음절 잘림 방지 및 앞부분 긴 무음 제거
+          const channelData = e.inputBuffer.getChannelData(0);
+          pcmChunks.push(new Float32Array(channelData));
+          if (pcmChunks.length > 2) {
+            pcmChunks.shift();
+          }
+        } else if (state === "recording") {
           const channelData = e.inputBuffer.getChannelData(0);
           pcmChunks.push(new Float32Array(channelData));
         }
       };
 
-      source.connect(analyser);
+      sourceNode.connect(analyser);
       analyser.connect(processor);
       processor.connect(audioCtx.destination);
 
@@ -317,9 +365,7 @@ RECORDER_HTML = """<!DOCTYPE html>
       }, 1000);
 
     } catch (err) {
-      errMsg.textContent = "⚠️ 마이크 권한을 허용해 주세요: " + err.message;
-      errMsg.style.display = "block";
-      setFrameHeight();
+      showError("⚠️ 마이크 권한을 허용해 주세요: " + err.message);
     }
   }
 
@@ -331,12 +377,17 @@ RECORDER_HTML = """<!DOCTYPE html>
     const prevState = state;
     state = "idle";
 
-    if (processor) { processor.disconnect(); processor = null; }
+    try { if (processor) { processor.disconnect(); processor = null; } } catch (e) {}
+    try { if (analyser) { analyser.disconnect(); analyser = null; } } catch (e) {}
+    try { if (sourceNode) { sourceNode.disconnect(); sourceNode = null; } } catch (e) {}
     if (mediaStream) {
       mediaStream.getTracks().forEach(t => t.stop());
       mediaStream = null;
     }
-    if (audioCtx) { audioCtx.close(); audioCtx = null; }
+    if (audioCtx) {
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
 
     card.className = "rec-card";
     led.className = "led";
@@ -350,25 +401,36 @@ RECORDER_HTML = """<!DOCTYPE html>
       return;
     }
 
-    statusText.textContent = "✅ 녹음 완료! AI 선생님이 확인하고 있어요...";
-
     let totalLen = 0;
     for (const chunk of pcmChunks) totalLen += chunk.length;
-    const merged = new Float32Array(totalLen);
-    let offset = 0;
-    for (const chunk of pcmChunks) {
-      merged.set(chunk, offset);
-      offset += chunk.length;
+
+    if (totalLen < Math.floor(inputSampleRate * 0.1)) {
+      statusText.textContent = "녹음 시간이 너무 짧아요. 빨간 불이 켜진 뒤 또박또박 읽고 끝내기를 눌러주세요!";
+      return;
     }
 
-    const downsampled = downsampleBuffer(merged, inputSampleRate, 16000);
-    const wavBuffer = encodeWAV(downsampled, 16000);
-    const b64 = arrayBufferToBase64(wavBuffer);
+    statusText.textContent = "✅ 녹음 완료! AI 선생님이 확인하고 있어요...";
 
-    sendToStreamlit("streamlit:setComponentValue", {
-      value: { b64: b64, nonce: String(Date.now()) },
-      dataType: "json"
-    });
+    try {
+      const merged = new Float32Array(totalLen);
+      let offset = 0;
+      for (const chunk of pcmChunks) {
+        merged.set(chunk, offset);
+        offset += chunk.length;
+      }
+
+      const downsampled = downsampleBuffer(merged, inputSampleRate, 16000);
+      const wavBuffer = encodeWAV(downsampled, 16000);
+      const b64 = arrayBufferToBase64(wavBuffer);
+
+      notifyReady();
+      sendToStreamlit("streamlit:setComponentValue", {
+        value: { b64: b64, nonce: String(Date.now()) },
+        dataType: "json"
+      });
+    } catch (err) {
+      showError("⚠️ 녹음 데이터 전송 중 오류가 발생했어요: " + err.message);
+    }
   }
 
   actionBtn.addEventListener("click", function() {
@@ -385,12 +447,12 @@ RECORDER_HTML = """<!DOCTYPE html>
 
 @st.cache_resource
 def get_waveform_recorder_component():
-    comp_dir = os.path.join(tempfile.gettempdir(), "kst_waveform_recorder_v2")
+    comp_dir = os.path.join(tempfile.gettempdir(), "kst_waveform_recorder_v3")
     os.makedirs(comp_dir, exist_ok=True)
     index_path = os.path.join(comp_dir, "index.html")
     with open(index_path, "w", encoding="utf-8") as f:
         f.write(RECORDER_HTML)
-    return components.declare_component("kst_waveform_recorder_v2", path=comp_dir)
+    return components.declare_component("kst_waveform_recorder_v3", path=comp_dir)
 
 waveform_recorder = get_waveform_recorder_component()
 
@@ -496,8 +558,6 @@ def _find_internal_silences_in_window(wav_bytes: bytes, win_start: float, win_en
 def detect_intra_unit_pauses(target_sentences: list[str], wav_bytes: bytes, whisper_words, min_pause_sec: float = 1.0):
     """
     의미단위(어절) 내부의 글자들 사이에서 min_pause_sec(1.0초) 이상의 간격이 발생한 경우를 감지.
-    Returns: list of dicts:
-      [{"unit": "날아간다", "broken_display": "날 [ ⏸️ 1.3초 공백 ] 아간다", "max_gap": 1.3}, ...]
     """
     units = split_meaning_units(target_sentences)
     clean_tokens = _extract_word_tokens(whisper_words)
@@ -549,7 +609,6 @@ def detect_intra_unit_pauses(target_sentences: list[str], wav_bytes: bytes, whis
         if not toks:
             continue
 
-        # 1) 동일 의미단위가 여러 토큰으로 쪼개졌고, 토큰 사이 시간 간격 >= min_pause_sec 인 경우
         if len(toks) >= 2:
             has_long_gap = False
             max_gap = 0.0
@@ -569,7 +628,6 @@ def detect_intra_unit_pauses(target_sentences: list[str], wav_bytes: bytes, whis
                 })
                 continue
 
-        # 2) 단일 토큰으로 인식되었더라도 해당 토큰 시간 구간 내 파형에 >= min_pause_sec 무음이 존재하는 경우
         for tok in toks:
             w_str = tok["word"]
             if len(w_str) >= 2 and (tok["end"] - tok["start"]) >= min_pause_sec:
@@ -630,8 +688,6 @@ def render_intra_pause_feedback(violations: list[dict]):
 
 # ==========================================
 # 0-2. 음성 자료 지원(TTS 읽어주기) 헬퍼
-#      - 앞부분 잘림 방지를 위해 0.3초 무음 패딩 추가
-#      - 자동 재생(autoplay) 없이 재생 버튼(▶)을 눌러 재생
 # ==========================================
 def _prepend_silence_to_wav(wav_bytes: bytes, silence_sec: float = 0.3) -> bytes:
     """WAV 오디오 앞부분에 무음 구간을 삽입해 재생 시작 시 첫 음절 잘림 방지"""
@@ -727,6 +783,42 @@ def decompose_syllable(char: str):
     jung = JUNGSUNG[(code % 588) // 28]
     jong = JONGSUNG[code % 28]
     return cho, jung, jong
+
+def render_k1_feedback(fb: dict):
+    """[국어 1] AI 선생님 피드백 UI 렌더링 (리런 후에도 유지)"""
+    if not fb:
+        return
+    if fb.get("audio_bytes"):
+        st.caption("🎧 내가 방금 녹음한 소리:")
+        st.audio(fb["audio_bytes"], format="audio/wav")
+
+    if fb.get("type") == "error_msg":
+        st.error(fb["message"])
+        return
+    if fb.get("type") == "warning_msg":
+        st.warning(fb["message"])
+        return
+
+    st.info(f"🎤 학생이 낸 소리: **{fb['spoken_text']}**")
+    st.error(f"💡 **'{fb['spoken_char']}'**(으)로 들렸어요! **{fb['wrong_desc']}** 부분을 구별해서 다시 읽어볼까요?")
+
+    t_cho, t_jung, t_jong = fb["t_cho"], fb["t_jung"], fb["t_jong"]
+    cho_html = f"<span style='color: #DC2626;'>{t_cho}</span>" if not fb["cho_ok"] else t_cho
+    jung_html = f"<span style='color: #2563EB;'>{t_jung}</span>" if not fb["jung_ok"] else t_jung
+
+    if t_jong != "":
+        jong_html = f"<span style='color: #16A34A;'>{t_jong}</span>" if not fb["jong_ok"] else t_jong
+        jamo_desc = f"정답은 <b>{cho_html}</b> + <b>{jung_html}</b> + <b>{jong_html}</b> 예요."
+    else:
+        jamo_desc = f"정답은 받침 없는 <b>{cho_html}</b> + <b>{jung_html}</b> 예요."
+
+    st.markdown(
+        f"<div style='background-color: #FFFBEB; border: 2px solid #F59E0B; border-radius: 14px; padding: 14px 18px; margin-top: 8px; text-align: center;'>"
+        f"<div style='font-size: 20px; color: #1E293B; margin-bottom: 6px;'>{jamo_desc}</div>"
+        f"<div style='font-size: 14px; color: #92400E;'>👆 위의 <b>🔊 글자 소리 들어보기</b> 버튼을 눌러 선생님 소리와 비교한 뒤 다시 녹음해 보세요!</div>"
+        f"</div>",
+        unsafe_allow_html=True
+    )
 
 # ==========================================
 # 2. 띄어 읽기 연습 데이터 (초등 1~2학년 수준 2어절 / 3어절)
@@ -1327,6 +1419,8 @@ if "k1_last_spoken" not in st.session_state:
     st.session_state.k1_last_spoken = ""
 if "k1_tts_used" not in st.session_state:
     st.session_state.k1_tts_used = False
+if "k1_feedback" not in st.session_state:
+    st.session_state.k1_feedback = None
 
 # [국어 2] 띄어 읽기 연습 상태
 if "k2_stage" not in st.session_state:
@@ -1425,6 +1519,7 @@ def reset_student_progress():
     st.session_state.k1_solved = False
     st.session_state.k1_last_spoken = ""
     st.session_state.k1_tts_used = False
+    st.session_state.k1_feedback = None
     st.session_state.k1_q_count += 1
     
     st.session_state.k2_stage = 1
@@ -1568,6 +1663,7 @@ if mode == "학생용":
                         st.session_state.k1_solved = False
                         st.session_state.k1_last_spoken = ""
                         st.session_state.k1_tts_used = False
+                        st.session_state.k1_feedback = None
                         st.session_state.k1_q_count += 1
                         st.rerun()
                 
@@ -1577,14 +1673,13 @@ if mode == "학생용":
                     audio_bytes = render_waveform_mic(key=f"k_mic_1_{st.session_state.k1_q_count}")
                     
                     if audio_bytes:
-                        st.audio(audio_bytes, format="audio/wav")
-                        
                         with st.spinner("AI 선생님이 목소리를 듣고 있어요... 🤖"):
                             audio_file = io.BytesIO(audio_bytes)
                             audio_file.name = "record.wav"
                             
                             try:
-                                stt_prompt = "초등학교 1, 2학년 국어 낱말 발음 연습입니다. 교과서와 일상생활에 나오는 한 글자 낱말을 또박또박 읽은 소리입니다."
+                                # 단일 음절 발음 인식 정확도를 높이기 위한 한 글자 낱말 예시 프롬프트
+                                stt_prompt = "개, 게, 귀, 나, 너, 뒤, 무, 배, 벼, 비, 새, 소, 시, 자, 쥐, 차, 코, 키, 파, 해, 혀, 강, 곰, 공, 국, 글, 김, 길, 꿈, 꽃, 눈, 달, 닭, 돌, 땅, 떡, 말, 몸, 물, 문, 발, 밤, 밥, 방, 뱀, 별, 병, 봄, 북, 불, 빵, 산, 상, 섬, 손, 숲, 실, 약, 양, 옷, 왕, 입, 집, 창, 책, 춤, 컵, 콩, 탑, 팔, 풀, 흙, 힘."
                                 
                                 transcript = client.audio.transcriptions.create(
                                     model="whisper-1", 
@@ -1594,8 +1689,6 @@ if mode == "학생용":
                                 )
                                 
                                 spoken_text = transcript.text.strip()
-                                st.info(f"🎤 학생이 낸 소리: **{spoken_text}**")
-                                
                                 hangul_chars = [ch for ch in spoken_text if '가' <= ch <= '힣']
                                 
                                 if len(hangul_chars) > 0:
@@ -1607,6 +1700,7 @@ if mode == "학생용":
                                         st.session_state.k1_solved = True
                                         st.session_state.k1_last_spoken = spoken_text
                                         st.session_state.k1_streak += 1
+                                        st.session_state.k1_feedback = None
                                         st.rerun()
                                     else:
                                         st.session_state.k1_streak = 0
@@ -1625,31 +1719,53 @@ if mode == "학생용":
                                         if not jong_ok:
                                             wrong_parts.append("받침(끝소리)")
                                         
-                                        wrong_desc = ", ".join(wrong_parts)
+                                        wrong_desc = ", ".join(wrong_parts) if wrong_parts else "발음"
                                         log_attempt("국어", "비슷한 글자 찾기", target_word, spoken_char, False, f"{wrong_desc} 오류", tts_used=st.session_state.k1_tts_used)
-                                        st.error(f"💡 '{spoken_char}'(으)로 들렸어요! **{wrong_desc}** 부분을 구별해서 다시 읽어볼까요?")
                                         
-                                        cho_html = f"<span style='color: red;'>{t_cho}</span>" if not cho_ok else t_cho
-                                        jung_html = f"<span style='color: blue;'>{t_jung}</span>" if not jung_ok else t_jung
-                                        
-                                        if t_jong != "":
-                                            jong_html = f"<span style='color: #2E8B57;'>{t_jong}</span>" if not jong_ok else t_jong
-                                            st.markdown(f"<h3 style='text-align: center;'>정답은 {cho_html} + {jung_html} + {jong_html} 예요. 위 소리 듣기 버튼을 눌러 비교해 보세요!</h3>", unsafe_allow_html=True)
-                                        else:
-                                            st.markdown(f"<h3 style='text-align: center;'>정답은 받침 없는 {cho_html} + {jung_html} 예요. 위 소리 듣기 버튼을 눌러 비교해 보세요!</h3>", unsafe_allow_html=True)
+                                        st.session_state.k1_feedback = {
+                                            "type": "mismatch",
+                                            "audio_bytes": audio_bytes,
+                                            "spoken_text": spoken_text,
+                                            "spoken_char": spoken_char,
+                                            "wrong_desc": wrong_desc,
+                                            "t_cho": t_cho,
+                                            "t_jung": t_jung,
+                                            "t_jong": t_jong,
+                                            "cho_ok": cho_ok,
+                                            "jung_ok": jung_ok,
+                                            "jong_ok": jong_ok,
+                                        }
+                                        st.rerun()
                                 else:
-                                    st.error("💡 무슨 말인지 잘 못 들었어요. 빨간 불이 켜진 뒤 다시 크고 또박또박 말해볼까요?")
+                                    st.session_state.k1_feedback = {
+                                        "type": "error_msg",
+                                        "audio_bytes": audio_bytes,
+                                        "message": "💡 무슨 말인지 잘 못 들었어요. 빨간 불이 켜진 뒤 마이크 가까이에서 다시 크고 또박또박 말해볼까요?"
+                                    }
+                                    st.rerun()
                                     
                             except Exception as e:
                                 if "audio_too_short" in str(e):
-                                    st.warning("⚠️ 녹음된 소리가 너무 짧거나 마이크가 인식되지 않았어요. 마이크 연결과 권한을 확인해 주세요!")
+                                    st.session_state.k1_feedback = {
+                                        "type": "warning_msg",
+                                        "message": "⚠️ 녹음된 소리가 너무 짧거나 마이크가 인식되지 않았어요. 마이크 연결과 권한을 확인해 주세요!"
+                                    }
                                 else:
-                                    st.error(f"❌ 시스템 오류가 발생했습니다: {e}")
+                                    st.session_state.k1_feedback = {
+                                        "type": "error_msg",
+                                        "message": f"❌ 시스템 오류가 발생했습니다: {e}"
+                                    }
+                                st.rerun()
+
+                    # 저장된 AI 선생님 피드백이 있으면 렌더링 (소리 듣기 버튼 클릭 시에도 유지)
+                    if st.session_state.k1_feedback:
+                        render_k1_feedback(st.session_state.k1_feedback)
                     
                     st.write("")
                     if st.button("🔄 다른 글자로 바꾸기", key="skip_word_btn"):
                         st.session_state.k1_target = generate_word(exclude_word=target_word)
                         st.session_state.k1_tts_used = False
+                        st.session_state.k1_feedback = None
                         st.session_state.k1_q_count += 1
                         st.rerun()
 
