@@ -404,49 +404,229 @@ def render_waveform_mic(key: str):
             return base64.b64decode(res["b64"])
     return None
 
-def count_speech_bursts(wav_bytes: bytes, silence_sec_threshold: float = 0.55) -> int:
-    """녹음된 WAV 파형에서 긴 쉼(무음 구간)으로 나뉜 발화 덩어리 개수를 계산"""
+# ==========================================
+# 0-1. 의미단위(어절) 내부 글자 간 1초 이상 공백 감지 헬퍼
+# ==========================================
+def normalize_korean_only(text: str) -> str:
+    return re.sub(r"[^가-힣0-9]", "", text)
+
+def split_meaning_units(sentences: list[str]) -> list[str]:
+    """문장 리스트에서 각 의미단위(어절, 문장부호 제거) 리스트를 반환"""
+    units = []
+    for sent in sentences:
+        for raw_w in sent.split():
+            clean_w = normalize_korean_only(raw_w)
+            if clean_w:
+                units.append(clean_w)
+    return units
+
+def _extract_word_tokens(whisper_words) -> list[dict]:
+    tokens = []
+    if not whisper_words:
+        return tokens
+    for item in whisper_words:
+        if isinstance(item, dict):
+            w = item.get("word", "")
+            st_t = item.get("start", 0.0)
+            en_t = item.get("end", 0.0)
+        else:
+            w = getattr(item, "word", "")
+            st_t = getattr(item, "start", 0.0)
+            en_t = getattr(item, "end", 0.0)
+        cw = normalize_korean_only(str(w))
+        if cw:
+            tokens.append({"word": cw, "start": float(st_t), "end": float(en_t)})
+    return tokens
+
+def _find_internal_silences_in_window(wav_bytes: bytes, win_start: float, win_end: float, min_pause_sec: float = 1.0):
+    """특정 시간 구간 [win_start, win_end] 내에서 발화 사이의 무음 구간(>= min_pause_sec)을 찾아 반환"""
     try:
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
             rate = wf.getframerate()
             frames = wf.readframes(wf.getnframes())
             samples = struct.unpack(f"<{len(frames)//2}h", frames)
             if not samples:
-                return 0
-            
-            win = max(1, int(rate * 0.05))
+                return []
+
+            step = max(1, int(rate * 0.02))  # 20ms 단위 분석
             energies = []
-            for i in range(0, len(samples), win):
-                chunk = samples[i:i+win]
+            for i in range(0, len(samples), step):
+                chunk = samples[i:i+step]
                 rms = math.sqrt(sum(s * s for s in chunk) / len(chunk))
                 energies.append(rms)
-            
-            peak = max(energies) if energies else 0
-            if peak < 250:
-                return 0
-            
-            thresh = max(250.0, peak * 0.14)
-            active = [e > thresh for e in energies]
-            
-            if not any(active):
-                return 0
-            first_idx = active.index(True)
-            last_idx = len(active) - 1 - active[::-1].index(True)
-            trimmed = active[first_idx:last_idx+1]
-            
-            min_silence_windows = int(silence_sec_threshold / 0.05)
-            bursts = 1
-            silent_run = 0
-            for is_speech in trimmed:
-                if not is_speech:
-                    silent_run += 1
+
+            global_peak = max(energies) if energies else 0
+            if global_peak < 250:
+                return []
+            thresh = max(250.0, global_peak * 0.12)
+
+            i_start = max(0, int(win_start / 0.02))
+            i_end = min(len(energies), int(math.ceil(win_end / 0.02)))
+            sub_active = [e > thresh for e in energies[i_start:i_end]]
+            if not any(sub_active):
+                return []
+
+            first_sp = sub_active.index(True)
+            last_sp = len(sub_active) - 1 - sub_active[::-1].index(True)
+            if last_sp <= first_sp:
+                return []
+
+            silences = []
+            run_start = None
+            for idx in range(first_sp, last_sp + 1):
+                if not sub_active[idx]:
+                    if run_start is None:
+                        run_start = idx
                 else:
-                    if silent_run >= min_silence_windows:
-                        bursts += 1
-                    silent_run = 0
-            return bursts
+                    if run_start is not None:
+                        dur = (idx - run_start) * 0.02
+                        if dur >= min_pause_sec:
+                            silences.append({
+                                "start": (i_start + run_start) * 0.02,
+                                "end": (i_start + idx) * 0.02,
+                                "dur": dur,
+                                "speech_first": (i_start + first_sp) * 0.02,
+                                "speech_last": (i_start + last_sp + 1) * 0.02,
+                            })
+                        run_start = None
+            return silences
     except Exception:
-        return 0
+        return []
+
+def detect_intra_unit_pauses(target_sentences: list[str], wav_bytes: bytes, whisper_words, min_pause_sec: float = 1.0):
+    """
+    의미단위(어절) 내부의 글자들 사이에서 min_pause_sec(1.0초) 이상의 간격이 발생한 경우를 감지.
+    Returns: list of dicts:
+      [{"unit": "날아간다", "broken_display": "날 [ ⏸️ 1.3초 공백 ] 아간다", "max_gap": 1.3}, ...]
+    """
+    units = split_meaning_units(target_sentences)
+    clean_tokens = _extract_word_tokens(whisper_words)
+    if not units or not clean_tokens:
+        return []
+
+    target_chars = []
+    char_to_unit = []
+    for u_idx, u in enumerate(units):
+        for ch in u:
+            target_chars.append(ch)
+            char_to_unit.append(u_idx)
+    target_str = "".join(target_chars)
+
+    spoken_chars = []
+    char_to_token = []
+    for t_idx, tok in enumerate(clean_tokens):
+        for ch in tok["word"]:
+            spoken_chars.append(ch)
+            char_to_token.append(t_idx)
+    spoken_str = "".join(spoken_chars)
+
+    if not target_str or not spoken_str:
+        return []
+
+    sm = SequenceMatcher(None, target_str, spoken_str)
+    token_unit_votes = [dict() for _ in clean_tokens]
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                u_idx = char_to_unit[i1 + offset]
+                t_idx = char_to_token[j1 + offset]
+                token_unit_votes[t_idx][u_idx] = token_unit_votes[t_idx].get(u_idx, 0) + 1
+
+    unit_tokens = [[] for _ in units]
+    last_u = 0
+    for t_idx, tok in enumerate(clean_tokens):
+        votes = token_unit_votes[t_idx]
+        if votes:
+            best_u = max(votes.items(), key=lambda x: x[1])[0]
+            last_u = best_u
+        else:
+            best_u = last_u
+        unit_tokens[best_u].append(tok)
+
+    violations = []
+    for u_idx, u_text in enumerate(units):
+        toks = unit_tokens[u_idx]
+        if not toks:
+            continue
+
+        # 1) 동일 의미단위가 여러 토큰으로 쪼개졌고, 토큰 사이 시간 간격 >= min_pause_sec 인 경우
+        if len(toks) >= 2:
+            has_long_gap = False
+            max_gap = 0.0
+            parts = [toks[0]["word"]]
+            for k in range(len(toks) - 1):
+                gap = max(0.0, toks[k + 1]["start"] - toks[k]["end"])
+                if gap >= min_pause_sec:
+                    has_long_gap = True
+                    max_gap = max(max_gap, gap)
+                    parts.append(f"[ ⏸️ {gap:.1f}초 공백 ]")
+                parts.append(toks[k + 1]["word"])
+            if has_long_gap:
+                violations.append({
+                    "unit": u_text,
+                    "broken_display": " ".join(parts),
+                    "max_gap": round(max_gap, 1),
+                })
+                continue
+
+        # 2) 단일 토큰으로 인식되었더라도 해당 토큰 시간 구간 내 파형에 >= min_pause_sec 무음이 존재하는 경우
+        for tok in toks:
+            w_str = tok["word"]
+            if len(w_str) >= 2 and (tok["end"] - tok["start"]) >= min_pause_sec:
+                silences = _find_internal_silences_in_window(wav_bytes, tok["start"], tok["end"], min_pause_sec)
+                if silences:
+                    sp_first = silences[0]["speech_first"]
+                    sp_last = silences[0]["speech_last"]
+                    total_sil = sum(s["dur"] for s in silences)
+                    total_sp = max(0.05, (sp_last - sp_first) - total_sil)
+
+                    pieces = []
+                    prev_sp_start = sp_first
+                    prev_char_idx = 0
+                    elapsed_sp = 0.0
+                    max_gap = 0.0
+
+                    for s in silences:
+                        elapsed_sp += max(0.0, s["start"] - prev_sp_start)
+                        ratio = min(0.99, max(0.01, elapsed_sp / total_sp))
+                        char_idx = max(prev_char_idx + 1, min(len(w_str) - 1, round(len(w_str) * ratio)))
+                        pieces.append(w_str[prev_char_idx:char_idx])
+                        pieces.append(f"[ ⏸️ {s['dur']:.1f}초 공백 ]")
+                        prev_char_idx = char_idx
+                        prev_sp_start = s["end"]
+                        max_gap = max(max_gap, s["dur"])
+                        if prev_char_idx >= len(w_str) - 1:
+                            break
+
+                    pieces.append(w_str[prev_char_idx:])
+                    violations.append({
+                        "unit": u_text,
+                        "broken_display": " ".join(pieces),
+                        "max_gap": round(max_gap, 1),
+                    })
+                    break
+
+    return violations
+
+def render_intra_pause_feedback(violations: list[dict]):
+    """의미단위 내 1초 이상 공백이 감지되었을 때 공백 위치를 시각적으로 피드백"""
+    items_html = "".join(
+        f"<li style='margin: 6px 0; font-size: 18px;'>"
+        f"원래 의미단위: <b>'{v['unit']}'</b> &nbsp;➡️&nbsp; "
+        f"<span style='color: #DC2626; font-weight: 800;'>{v['broken_display']}</span>"
+        f"</li>"
+        for v in violations
+    )
+    st.markdown(
+        f"<div style='background-color: #FEF2F2; border: 2px solid #F87171; border-radius: 14px; padding: 16px 20px; margin: 10px 0;'>"
+        f"<div style='font-size: 16px; font-weight: 800; color: #B91C1C; margin-bottom: 6px;'>"
+        f"⏸️ 의미단위 안의 글자 사이가 1초 이상 떨어져 공백이 생겼어요!</div>"
+        f"<ul style='margin: 6px 0 8px 18px; padding: 0; color: #1E293B;'>{items_html}</ul>"
+        f"<div style='font-size: 14px; color: #7F1D1D;'>"
+        f"💡 같은 의미단위(<code>/</code> 사이) 안의 글자들은 중간에 멈추지 말고 한 번에 이어서 붙여 읽어보세요!</div>"
+        f"</div>",
+        unsafe_allow_html=True
+    )
 
 # ==========================================
 # 0-2. 음성 자료 지원(TTS 읽어주기) 헬퍼
@@ -708,9 +888,6 @@ def generate_paragraph(stage, exclude_text=None):
         if full_text != exclude_text:
             return item
 
-def normalize_korean_only(text: str) -> str:
-    return re.sub(r"[^가-힣0-9]", "", text)
-
 def evaluate_paragraph_reading(target_sentences, spoken_text):
     target_full = " ".join(target_sentences)
     norm_target = normalize_korean_only(target_full)
@@ -741,12 +918,11 @@ def evaluate_paragraph_reading(target_sentences, spoken_text):
 # 4. 수학 학습 데이터 (초등 1·2학년 교육과정 맞춤형)
 # ==========================================
 
-# [수학 1] 알맞은 말과 기호 찾기: 교육과정 수 범위별 동적 문장제 생성기
 COMPARE_TEMPLATES_G1 = [
     ("9까지의 수", "바구니에 사과 {n1}개와 배 {n2}개가 있습니다.", "어느 과일이 더 많나요?", "두 과일의 개수를 비교해 보세요."),
     ("9까지의 수", "책상 위에 연필 {n1}자루와 지우개 {n2}개가 있습니다.", "어느 학용품이 더 적은가요?", "두 학용품의 수를 비교해 보세요."),
     ("9까지의 수", "운동장에 강아지 {n1}마리와 고양이 {n2}마리가 있습니다.", "어느 동물이 더 많나요?", "두 동물의 수를 비교해 보세요."),
-    ("9까지의 수", "접시에 딸기 {n1}개와 귤 {n2}개가 놓여 있습니다.", "어느 과일이 더 적은가요?", "두 과일의 개수를 비교해 보세요."),
+    ("9까지의 수", "접시에 딸기 {n1}개와 귤 {n2}개가 놓여 있습니다.", "어느 과일이 더 적은가요?", "두 과일의 수를 비교해 보세요."),
     ("9까지의 수", "꽃병에 장미 {n1}송이와 튤립 {n2}송이가 꽂혀 있습니다.", "어느 꽃이 더 많나요?", "두 꽃의 송이 수를 비교해 보세요."),
     ("9까지의 수", "민수는 사탕 {n1}개, 지수는 사탕 {n2}개를 가지고 있습니다.", "누가 더 많이 가지고 있나요?", "두 친구의 사탕 수를 비교해 보세요."),
     ("50까지의 수", "구슬이 빨간 통에 {n1}개, 파란 통에 {n2}개 들어 있습니다.", "어느 통에 구슬이 더 많나요?", "두 통의 구슬 수를 비교해 보세요."),
@@ -906,7 +1082,6 @@ def get_place_compare_hint(n1: int, n2: int) -> str:
             return f"가장 높은 자리부터 차례대로 비교하면 **{p_name}** 숫자(`{s1[idx]}`와 `{s2[idx]}`)가 달라요! 따라서 **{bigger}**이(가) 더 큽니다."
     return ""
 
-# [수학 2] 차근차근 식 세우기: 1학년(덧셈·뺄셈) / 2학년(곱셈구구 중심 + 덧셈·뺄셈)
 WORD_PROBLEMS_G1 = [
     {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "사과가 3개, 배가 2개 있습니다. 모두 몇 개일까요?", "n1": 3, "op": "+", "n2": 2, "ans": 5, "e1": "🍎", "e2": "🍐"},
     {"unit": "1학년 수학 · 덧셈과 뺄셈", "text": "딸기가 4개, 바나나가 5개 있습니다. 과일은 모두 몇 개일까요?", "n1": 4, "op": "+", "n2": 5, "ans": 9, "e1": "🍓", "e2": "🍌"},
@@ -942,7 +1117,6 @@ def generate_word_problem(grade: str, exclude_text=None):
         if prob["text"] != exclude_text:
             return prob
 
-# [수학 3] 숫자 읽기 (한자어 수 읽기 + 고유어 수 읽기 및 자릿수별 오류 진단)
 SINO_DIGITS = ["", "일", "이", "삼", "사", "오", "육", "칠", "팔", "구"]
 NATIVE_ONES = ["", "하나", "둘", "셋", "넷", "다섯", "여섯", "일곱", "여덟", "아홉"]
 NATIVE_TENS = ["", "열", "스물", "서른", "마흔", "쉰", "예순", "일흔", "여든", "아흔"]
@@ -1030,10 +1204,6 @@ def parse_native_places(text: str):
     }
 
 def diagnose_reading_attempt(num: int, user_text: str, mode_type: str):
-    """
-    mode_type: 'sino' (일, 이, 삼... 읽기) or 'native' (하나, 둘, 셋... 읽기)
-    Returns (is_ok: bool, wrong_places: list[str], html_feedback: str)
-    """
     clean = user_text.replace(" ", "").strip()
     sino_target, native_target = format_full_readings(num)
     target_str = sino_target if mode_type == "sino" else native_target
@@ -1081,8 +1251,27 @@ def diagnose_reading_attempt(num: int, user_text: str, mode_type: str):
     return False, wrong_places, " &nbsp;|&nbsp; ".join(html_parts)
 
 # ==========================================
-# 5. 실제 학습 이력 기록(Logging) 함수 (한국 시간 KST 적용)
+# 5. 실제 학습 이력 기록(Logging) 및 학생 등록 관리
 # ==========================================
+def get_registered_student_name(grade: str, class_name: str, number: int):
+    """학년·반·번호로 이미 등록된 학생 이름이 있으면 반환, 없으면 None 반환"""
+    key = (grade, class_name, int(number))
+    if "registered_students" not in st.session_state:
+        st.session_state.registered_students = {}
+    if key in st.session_state.registered_students:
+        return st.session_state.registered_students[key]
+    
+    for entry in st.session_state.get("learning_logs", []):
+        if (
+            entry.get("학년") == grade
+            and entry.get("반") == class_name
+            and int(entry.get("번호", -1)) == int(number)
+            and entry.get("이름") not in (None, "", "미입력")
+        ):
+            st.session_state.registered_students[key] = entry["이름"]
+            return entry["이름"]
+    return None
+
 def log_attempt(subject, activity, question, student_answer, is_correct, error_type, hint_used=False, tts_used=False):
     s_info = st.session_state.student_info or {"grade": "미입력", "class": "미입력", "number": 0, "name": "미입력"}
     student_label = f"{s_info['grade']} {s_info['class']} {s_info['number']}번 {s_info['name']}"
@@ -1115,6 +1304,9 @@ def log_attempt(subject, activity, question, student_answer, is_correct, error_t
 # ==========================================
 if "student_info" not in st.session_state:
     st.session_state.student_info = None
+
+if "registered_students" not in st.session_state:
+    st.session_state.registered_students = {}
 
 if "learning_logs" not in st.session_state:
     st.session_state.learning_logs = []
@@ -1268,7 +1460,7 @@ if mode == "학생용":
     # ------------------------------------------
     if st.session_state.student_info is None:
         st.title("🎒 즐거운 배움터 입장하기")
-        st.write("공부를 시작하기 전에 **학년, 반, 번호, 이름**을 입력해 주세요! 선생님이 학습 기록을 확인할 수 있어요.")
+        st.write("공부를 시작하기 전에 **학년, 반, 번호, 이름**을 입력해 주세요! *(학년·반·번호당 한 명의 학생만 등록할 수 있어요)*")
         
         with st.form("student_login_form"):
             col1, col2, col3, col4 = st.columns([1.2, 1.2, 1.2, 2])
@@ -1284,17 +1476,26 @@ if mode == "학생용":
             submitted = st.form_submit_button("🚀 학습 시작하기", type="primary", use_container_width=True)
             
             if submitted:
-                if name_in.strip() == "":
+                clean_name = name_in.strip()
+                if clean_name == "":
                     st.warning("⚠️ 이름을 입력해 주세요!")
                 else:
-                    st.session_state.student_info = {
-                        "grade": grade_in,
-                        "class": class_in,
-                        "number": int(number_in),
-                        "name": name_in.strip()
-                    }
-                    reset_student_progress()
-                    st.rerun()
+                    existing_name = get_registered_student_name(grade_in, class_in, int(number_in))
+                    if existing_name is not None and existing_name != clean_name:
+                        st.error(
+                            f"🚫 **{grade_in} {class_in} {int(number_in)}번**은 이미 **{existing_name}** 학생으로 등록되어 있습니다! "
+                            f"학년·반·번호당 학생은 한 명만 등록할 수 있어요."
+                        )
+                    else:
+                        st.session_state.registered_students[(grade_in, class_in, int(number_in))] = clean_name
+                        st.session_state.student_info = {
+                            "grade": grade_in,
+                            "class": class_in,
+                            "number": int(number_in),
+                            "name": clean_name
+                        }
+                        reset_student_progress()
+                        st.rerun()
     
     # ------------------------------------------
     # [STEP 1] 학생 정보 입력 완료 후 학습 화면
@@ -1453,7 +1654,7 @@ if mode == "학생용":
                         st.rerun()
 
             # ------------------------------------------
-            # [국어 2] 띄어 읽기 연습
+            # [국어 2] 띄어 읽기 연습 (의미단위 내 1초 이상 공백 감지 포함)
             # ------------------------------------------
             elif korean_choice == "2. 띄어 읽기 연습":
                 st.subheader("2. 띄어 읽기 연습")
@@ -1477,7 +1678,7 @@ if mode == "학생용":
                     st.session_state.k2_q_count += 1
                     st.rerun()
                 
-                st.write("의미단위(`/`)가 표시된 곳에서 숨을 살짝 고르며 뜻이 잘 통하게 읽어보자!")
+                st.write("같은 의미단위(`/`) 안의 글자들은 붙여 읽고, 의미단위(`/`)가 표시된 곳에서만 숨을 살짝 고르며 읽어보자!")
                 
                 target_sentence = st.session_state.k2_target
                 slashed_sentence = format_slash_hint(target_sentence)
@@ -1518,7 +1719,7 @@ if mode == "학생용":
                 if st.session_state.k2_solved:
                     if st.session_state.k2_last_spoken:
                         st.info(f"🎤 학생이 낸 소리: **{st.session_state.k2_last_spoken}**")
-                    st.success("🎉 참 잘했어요! 의미단위에 맞게 띄어 읽어서 문장 뜻이 정확하게 전달되네요!")
+                    st.success("🎉 참 잘했어요! 의미단위 안의 글자들은 붙여 읽고, 의미단위에 맞게 띄어 읽었네요!")
                     
                     if st.button("➡️ 다음 문장 연습하기", type="primary", use_container_width=True):
                         st.session_state.k2_target = generate_sentence(st.session_state.k2_stage, exclude_sentence=target_sentence)
@@ -1537,7 +1738,7 @@ if mode == "학생용":
                     if audio_bytes_2:
                         st.audio(audio_bytes_2, format="audio/wav")
                         
-                        with st.spinner("AI 선생님이 띄어 읽기를 분석하고 있어요... 🤖"):
+                        with st.spinner("AI 선생님이 띄어 읽기와 의미단위 간격을 분석하고 있어요... 🤖"):
                             audio_file_2 = io.BytesIO(audio_bytes_2)
                             audio_file_2.name = "record_2.wav"
                             
@@ -1546,10 +1747,13 @@ if mode == "학생용":
                                     model="whisper-1", 
                                     file=audio_file_2,
                                     language="ko",
-                                    prompt="어린이가 끊어 읽는 곳에 따라 띄어쓰기를 구분하여 받아씁니다."
+                                    prompt="어린이가 끊어 읽는 곳에 따라 띄어쓰기를 구분하여 받아씁니다.",
+                                    response_format="verbose_json",
+                                    timestamp_granularities=["word"]
                                 )
                                 
                                 spoken_text_2 = transcript_2.text.strip()
+                                whisper_words_2 = getattr(transcript_2, "words", None) or []
                                 clean_spoken_2 = re.sub(r"[.,!?]", "", spoken_text_2).strip()
                                 clean_target_2 = re.sub(r"[.,!?]", "", target_sentence).strip()
                                 
@@ -1557,11 +1761,19 @@ if mode == "학생용":
                                 
                                 spoken_words = clean_spoken_2.split()
                                 target_words = clean_target_2.split()
+                                intra_pauses_2 = detect_intra_unit_pauses([target_sentence], audio_bytes_2, whisper_words_2, min_pause_sec=1.0)
                                 
-                                speech_bursts = count_speech_bursts(audio_bytes_2, silence_sec_threshold=0.55)
-                                unnatural_mid_pause = (speech_bursts > len(target_words))
-                                
-                                if spoken_words == target_words and not unnatural_mid_pause:
+                                if intra_pauses_2:
+                                    broken_summary = ", ".join([v["broken_display"] for v in intra_pauses_2])
+                                    log_attempt(
+                                        "국어", "띄어 읽기 연습", target_sentence,
+                                        f"{clean_spoken_2} ({broken_summary})", False, "의미단위 내 끊어 읽기(1초 이상 공백) 오류",
+                                        hint_used=st.session_state.show_slash_hint, tts_used=st.session_state.k2_tts_used
+                                    )
+                                    st.session_state.show_slash_hint = True
+                                    st.error(f"❌ 틀렸어요! 같은 의미단위 안의 글자를 1초 이상 띄어서 읽었어요. **{slashed_sentence}** 표시를 보며 다시 읽어볼까요?")
+                                    render_intra_pause_feedback(intra_pauses_2)
+                                elif spoken_words == target_words:
                                     log_attempt("국어", "띄어 읽기 연습", target_sentence, clean_spoken_2, True, "없음", hint_used=st.session_state.show_slash_hint, tts_used=st.session_state.k2_tts_used)
                                     st.session_state.k2_solved = True
                                     st.session_state.k2_last_spoken = clean_spoken_2
@@ -1573,8 +1785,6 @@ if mode == "학생용":
                                     st.session_state.show_slash_hint = True
                                     if "아버지가" in clean_target_2 and "가방에" in clean_spoken_2:
                                         st.error("💡 아뿔싸! 아버지가 '가방'에 들어가셨네요. 의미단위(`/`) 표시가 있는 곳에서 끊어 다시 읽어볼까요?")
-                                    elif unnatural_mid_pause:
-                                        st.warning(f"💡 낱말 중간에 멈춤이 길어서 의미단위가 끊어졌어요! **{slashed_sentence}** 처럼 빗금(`/`) 표시된 곳에서만 쉬며 다시 읽어볼까요?")
                                     elif "".join(spoken_words) == "".join(target_words):
                                         st.warning(f"💡 띄어 읽는 위치가 달라졌어요! **{slashed_sentence}** 처럼 빗금(`/`)이 있는 곳에서 숨을 고르며 다시 읽어볼까요?")
                                     else:
@@ -1595,7 +1805,7 @@ if mode == "학생용":
                         st.rerun()
 
             # ------------------------------------------
-            # [국어 3] 긴 글 읽기 연습 (1단계: 짧은 문단 / 2단계: 긴 문단)
+            # [국어 3] 긴 글 읽기 연습 (1단계: 짧은 문단 / 2단계: 긴 문단 + 의미단위 내 1초 이상 공백 감지)
             # ------------------------------------------
             elif korean_choice == "3. 긴 글 읽기 연습":
                 st.subheader("3. 긴 글 읽기 연습")
@@ -1629,7 +1839,7 @@ if mode == "학생용":
                 k3_slot = f"k3_{st.session_state.k3_q_count}"
                 
                 st.caption(f"📚 관련 단원: **{para_item['unit']}** ({len(sentences)}문장)")
-                st.write("의미단위(`/`)와 문장 끝(`.`, `!`)에서 숨을 고르며 글의 내용을 생각하면서 읽어보자!")
+                st.write("같은 의미단위(`/`) 안의 글자들은 붙여 읽고, 의미단위와 문장 끝(`.`, `!`)에서만 숨을 고르며 읽어보자!")
                 
                 if st.session_state.k3_show_guide:
                     guided_lines = "<br>".join([f"<b>{idx+1}.</b> {format_slash_hint(s)}" for idx, s in enumerate(sentences)])
@@ -1664,7 +1874,7 @@ if mode == "학생용":
                     if st.session_state.k3_last_spoken:
                         st.info(f"🎤 학생이 읽은 내용: **{st.session_state.k3_last_spoken}**")
                     st.balloons()
-                    st.success(f"🎉 와, 긴 글을 끝까지 멋지게 읽었어요! (읽기 정확도: **{st.session_state.k3_last_acc}%**)")
+                    st.success(f"🎉 와, 긴 글을 의미단위별로 끝까지 멋지게 읽었어요! (읽기 정확도: **{st.session_state.k3_last_acc}%**)")
                     
                     if st.button("➡️ 다음 글 읽기 연습하기", type="primary", use_container_width=True):
                         st.session_state.k3_target = generate_paragraph(st.session_state.k3_stage, exclude_text=full_paragraph)
@@ -1684,7 +1894,7 @@ if mode == "학생용":
                     if audio_bytes_3:
                         st.audio(audio_bytes_3, format="audio/wav")
                         
-                        with st.spinner("AI 선생님이 긴 글 읽기를 듣고 분석하고 있어요... 🤖"):
+                        with st.spinner("AI 선생님이 긴 글 읽기와 의미단위 간격을 분석하고 있어요... 🤖"):
                             audio_file_3 = io.BytesIO(audio_bytes_3)
                             audio_file_3.name = "record_3.wav"
                             
@@ -1693,16 +1903,33 @@ if mode == "학생용":
                                     model="whisper-1",
                                     file=audio_file_3,
                                     language="ko",
-                                    prompt="초등학교 1, 2학년 어린이가 짧은 이야기를 소리 내어 읽는 음성입니다."
+                                    prompt="초등학교 1, 2학년 어린이가 짧은 이야기를 소리 내어 읽는 음성입니다.",
+                                    response_format="verbose_json",
+                                    timestamp_granularities=["word"]
                                 )
                                 
                                 spoken_text_3 = transcript_3.text.strip()
+                                whisper_words_3 = getattr(transcript_3, "words", None) or []
                                 st.info(f"🎤 학생이 읽은 내용: **{spoken_text_3}**")
                                 
                                 acc, missed_words = evaluate_paragraph_reading(sentences, spoken_text_3)
+                                intra_pauses_3 = detect_intra_unit_pauses(sentences, audio_bytes_3, whisper_words_3, min_pause_sec=1.0)
                                 summary_q = f"[{para_item['unit']}] {sentences[0]} 외 {len(sentences)-1}문장"
                                 
-                                if acc >= 85.0:
+                                if intra_pauses_3:
+                                    broken_summary = ", ".join([v["broken_display"] for v in intra_pauses_3])
+                                    log_attempt(
+                                        "국어", "긴 글 읽기 연습", summary_q,
+                                        f"정확도 {acc}% / {broken_summary}", False, "의미단위 내 끊어 읽기(1초 이상 공백) 오류",
+                                        hint_used=st.session_state.k3_show_guide, tts_used=st.session_state.k3_tts_used
+                                    )
+                                    st.session_state.k3_show_guide = True
+                                    st.error(f"❌ 틀렸어요! 같은 의미단위 안의 글자 사이가 1초 이상 떨어져 잘못 띄어 읽었어요. (읽기 정확도: **{acc}%**)")
+                                    render_intra_pause_feedback(intra_pauses_3)
+                                    if acc < 85.0 and missed_words:
+                                        sample_missed = ", ".join([f"**'{w}'**" for w in missed_words[:4]])
+                                        st.warning(f"💡 추가로 {sample_missed} 부분도 빠뜨리거나 다르게 읽었어요. 위의 **의미단위(/) 표시**를 보며 다시 읽어볼까요?")
+                                elif acc >= 85.0:
                                     log_attempt(
                                         "국어", "긴 글 읽기 연습", summary_q,
                                         f"정확도 {acc}% ({spoken_text_3[:35]}...)", True, "없음",
@@ -1744,9 +1971,6 @@ if mode == "학생용":
         # --- 수학 학습 탭 ---
         # ==========================================
         with tab_math:
-            # ------------------------------------------
-            # 학년 선택 바 (1학년 / 2학년 교육과정 맞춤형 문제 출제)
-            # ------------------------------------------
             g_col1, g_col2 = st.columns([1.6, 2.4])
             with g_col1:
                 selected_math_grade = st.radio(
@@ -2020,7 +2244,7 @@ if mode == "학생용":
                         st.rerun()
 
             # ------------------------------------------
-            # [수학 3] 숫자 읽기 (새 탭: 한자어·고유어 수 읽기 + 자릿수별 색상 피드백 + 힌트 + TTS)
+            # [수학 3] 숫자 읽기 (한자어·고유어 수 읽기 + 자릿수별 색상 피드백 + 힌트 + TTS)
             # ------------------------------------------
             elif math_choice == "3. 숫자 읽기":
                 st.subheader("3. 숫자 읽기")
@@ -2213,6 +2437,7 @@ elif mode == "교사용":
         st.write("")
         if st.button("🗑️ 학습 기록 초기화", use_container_width=True):
             st.session_state.learning_logs = []
+            st.session_state.registered_students = {}
             st.rerun()
             
     st.divider()
@@ -2343,6 +2568,8 @@ elif mode == "교사용":
                     st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n입술 모양에 따른 단모음(`ㅗ/ㅜ`, `ㅏ/ㅓ`) 구별이 흔들리고 있습니다. 거울을 보며 입 모양 크기를 과장해 소리 내는 조음 훈련을 권장합니다.")
                 elif "받침" in top_kr_err:
                     st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n끝소리(종성)를 탈락시키고 모음으로만 발음하는 경향이 있습니다. 글자 끝에서 혀나 입술을 닫아 소리를 멈추는 연습이 필요합니다.")
+                elif "의미단위 내 끊어 읽기" in top_kr_err:
+                    st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n하나의 의미단위(어절) 안의 글자들을 1초 이상 띄어서 발음하는 경향이 있습니다. 빗금(`/`) 안의 글자들을 한 덩어리로 붙여 읽는 연습을 먼저 진행한 뒤 문장 전체로 확장해 주세요.")
                 elif "긴 글" in top_kr_err:
                     st.warning(f"**[국어 집중 지도: {top_kr_err}]**\n\n긴 문장을 연속해 읽을 때 시선 추적이나 호흡 조절이 흔들려 낱말을 건너뛰는 경향이 있습니다. 먼저 **음성 자료 듣기**로 전체 흐름을 익힌 뒤, 의미단위(`/`) 끊어 읽기 표시를 보며 한 문장씩 따라 읽도록 지도해 주세요.")
                 else:
