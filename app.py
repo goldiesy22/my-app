@@ -701,11 +701,14 @@ def prepare_tts_audio(slot_key: str, text_to_read: str, speed: float = 0.82, lab
 
 def render_tts_player(slot_key: str):
     """준비된 음성이 있으면 자동 재생 없이 플레이어를 표시해 사용자가 재생 버튼(▶)을 눌러 듣도록 제공"""
-    active = st.session_state.get("active_tts", {}).get(slot_key)
-    if active:
-        label_prefix = f"**[{active['label']}]** " if active.get("label") else ""
-        st.caption(f"👇 {label_prefix}아래 플레이어의 **재생 버튼(▶)**을 눌러 소리를 들어보세요!")
-        st.audio(active["bytes"], format=active["format"])
+    # 💡 플레이어가 나타나도 아래 녹음기의 화면 위치가 바뀌지 않도록 항상 같은 컨테이너 안에 그림
+    #    (위치가 바뀌면 녹음기가 다시 연결되면서 녹음 결과가 서버로 전달되지 않는 문제가 생김)
+    with st.container():
+        active = st.session_state.get("active_tts", {}).get(slot_key)
+        if active:
+            label_prefix = f"**[{active['label']}]** " if active.get("label") else ""
+            st.caption(f"👇 {label_prefix}아래 플레이어의 **재생 버튼(▶)**을 눌러 소리를 들어보세요!")
+            st.audio(active["bytes"], format=active["format"])
 
 # ==========================================
 # 1. 비슷한 글자 찾기 데이터 (초등 1·2학년 교과서 및 일상생활 한 글자 낱말 통합)
@@ -1645,7 +1648,16 @@ if mode == "학생용":
                                 spoken_text = transcript.text.strip()
                                 hangul_chars = [ch for ch in spoken_text if '가' <= ch <= '힣']
                                 
-                                if len(hangul_chars) > 0:
+                                if len(set(hangul_chars)) >= 5:
+                                    # 💡 짧은 녹음에서 Whisper가 학생 목소리 대신 프롬프트 낱말 목록을 그대로 돌려주는 경우
+                                    #    (이때 모든 글자가 1번씩 나와 항상 '정답'으로 잘못 채점되던 문제 방지)
+                                    st.session_state.k1_feedback = {
+                                        "type": "error_msg",
+                                        "audio_bytes": audio_bytes,
+                                        "message": "💡 무슨 말인지 잘 못 들었어요. 빨간 불이 켜진 뒤 글자 하나만 크고 또박또박 말해볼까요?"
+                                    }
+                                    st.rerun()
+                                elif len(hangul_chars) > 0:
                                     counts = Counter(hangul_chars)
                                     max_count = counts.most_common(1)[0][1]
                                     
